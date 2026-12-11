@@ -28,6 +28,14 @@ for f in "$src"/*; do
 done
 link "$src/waybar-spotify" "$bin/waybar-spotify"
 
+# Optional Spicetify extension (remove and reorder songs in Next up): linked
+# when Spicetify is set up; enabling it is left to you (it restarts Spotify).
+spice=${SPICETIFY_CONFIG:-$HOME/.config/spicetify}/Extensions
+if [[ -d $spice ]]; then
+  link "$(cd "$(dirname "$0")/spicetify" && pwd)/waybar-spotify.js" "$spice/waybar-spotify.js"
+  echo "to enable it: spicetify config extensions waybar-spotify.js && spicetify apply"
+fi
+
 case :$PATH: in
   *:"$bin":*) ;;
   *) echo "note: $bin is not on your PATH; use the full path in key bindings" >&2 ;;

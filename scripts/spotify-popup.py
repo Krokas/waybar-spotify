@@ -4,6 +4,8 @@
 Shows the current track with its cover, a seek bar, transport buttons and,
 if the Spotify Web API is set up, the next few songs in the queue and a
 search (songs, albums, artists) to play them or add them to the queue.
+With the Spicetify extension (spicetify/waybar-spotify.js) connected, songs
+in Next up can be dragged to a new place or removed.
 
 Runs as a background process. Commands reach it over a socket in
 $XDG_RUNTIME_DIR (`waybar-spotify panel-show|panel-hide|panel-toggle|panel`,
@@ -52,6 +54,8 @@ SEARCH_DELAY_MS = 150   # typing pause before a search is sent (on top of
                         # the entry's own 150 ms)
 SEARCH_LIMIT = 10       # results of each kind (songs, albums, artists)
 REVEAL_MS = 180         # search section sliding open / shut
+EDIT_SETTLE_MS = 1500   # after a reorder/remove: re-read the queue if the
+                        # client hasn't said it changed by then
 
 HOME = Path.home()
 # Waybar's config dir: colors.css and style.css are read from here.
@@ -546,6 +550,10 @@ scale slider { min-width: 10px; min-height: 10px; margin: -4px; border-radius: 5
 #results scrollbar { background: transparent; border: none; }
 #results scrollbar slider { background: alpha(@accent, 0.35); min-width: 4px; border: none; }
 .q-play.done { color: @accent; }
+/* Next up with the Spicetify bridge: grip on the number, x on the time */
+.q-grip   { color: @accent; font-size: 13px; min-width: 14px; }
+.q-remove { color: @accent; font-size: 12px; }
+.q-row.dragging { background-color: alpha(@accent, 0.15); }
 """
 
 FALLBACK_COLORS = b"""
@@ -667,8 +675,220 @@ def available_height():
     return int(h / (mon.get("scale") or 1)) - reserved[1] - reserved[3]
 
 
+# --------------------------------------------------------------------------
+# Bridge to the Spotify client (spicetify/waybar-spotify.js)
+# --------------------------------------------------------------------------
+
+BRIDGE_PORT = 8899
+# Browsers always send their page's origin: only Spotify's own UI may connect,
+# not a web page that happens to know the port.
+BRIDGE_ORIGINS = ("https://xpui.app.spotify.com",)
+BRIDGE_TIMEOUT_MS = 4000
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # RFC 6455
+
+
+def fetch_queue_bridge(bridge):
+    """As fetch_queue, from the Spotify client itself: up to date at once,
+    and each item has the uid that removing or moving it needs."""
+    data = bridge.call("queue", {"limit": CFG["queue_length"]})
+    items = []
+    for it in data.get("items") or []:
+        artists = [tuple(a) for a in it.get("artists") or []]
+        items.append({
+            "title": it.get("title", ""), "artist": ", ".join(n for n, _ in artists),
+            "artists": artists, "album_uri": it.get("album_uri"),
+            "duration": it.get("duration", 0), "thumb": it.get("thumb"),
+            "uri": it.get("uri"), "uid": it.get("uid")})
+    cur = data.get("current") or {}
+    return {"current": track_key(cur.get("uri")), "items": items,
+            "artists": [tuple(a) for a in cur.get("artists") or []],
+            "album_uri": cur.get("album_uri")}
+
+
+class Bridge:
+    """Minimal WebSocket server for the Spicetify extension, which can read
+    the queue and remove or reorder songs in it (the Web API can't). One
+    client at a time; requests are answered on the GTK main loop."""
+
+    def __init__(self, on_event):
+        self.on_event = on_event  # on_event(name), on the main loop
+        self.conn = None
+        self.lock = threading.Lock()
+        self.pending = {}
+        self.next_id = 0
+        try:
+            self.srv = socket.create_server(("127.0.0.1", BRIDGE_PORT))
+        except OSError as e:
+            print(f"spotify-popup: bridge port {BRIDGE_PORT}: {e}", file=sys.stderr)
+            return
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    @property
+    def connected(self):
+        return self.conn is not None
+
+    def request(self, op, args, done):
+        """done(data, error) on the main loop; error is a message or None."""
+        conn = self.conn
+        if conn is None:
+            done(None, "The Spotify bridge isn't connected.")
+            return
+        with self.lock:
+            self.next_id += 1
+            rid = self.next_id
+            self.pending[rid] = done
+        try:
+            self._send(conn, json.dumps({"id": rid, "op": op, "args": args}))
+        except OSError:
+            self._finish(rid, None, "The Spotify bridge isn't connected.")
+            return
+        GLib.timeout_add(BRIDGE_TIMEOUT_MS, lambda: self._finish(
+            rid, None, "Spotify didn't answer.") and False)
+
+    def call(self, op, args):
+        """request() for worker threads: blocks, returns the data or raises
+        ApiError. Never call it on the main loop (the answer arrives there)."""
+        got = threading.Event()
+        box = {}
+
+        def done(data, err):
+            box["r"] = (data, err)
+            got.set()
+        GLib.idle_add(lambda: self.request(op, args, done) and False)
+        if not got.wait(BRIDGE_TIMEOUT_MS / 1000 + 1):
+            raise ApiError("Spotify didn't answer.")
+        data, err = box["r"]
+        if err:
+            raise ApiError(err)
+        return data
+
+    def _finish(self, rid, data, err):
+        with self.lock:
+            done = self.pending.pop(rid, None)
+        if done:
+            done(data, err)
+        return False
+
+    # ---- socket side (threads) ---------------------------------------------
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        try:
+            if not self._handshake(conn):
+                conn.close()
+                return
+        except OSError:
+            conn.close()
+            return
+        old, self.conn = self.conn, conn  # a reloaded client replaces the old
+        if old:
+            try:
+                old.close()
+            except OSError:
+                pass
+        try:
+            while True:
+                msg = self._read(conn)
+                if msg is None:
+                    break
+                try:
+                    msg = json.loads(msg)
+                except ValueError:
+                    continue
+                if "id" in msg:
+                    GLib.idle_add(self._finish, msg["id"], msg.get("data"), msg.get("error"))
+                elif msg.get("event"):
+                    GLib.idle_add(lambda e=msg["event"]: self.on_event(e) and False)
+        except OSError:
+            pass
+        finally:
+            if self.conn is conn:
+                self.conn = None
+                GLib.idle_add(lambda: self.on_event("disconnected") and False)
+            conn.close()
+
+    @staticmethod
+    def _handshake(conn):
+        conn.settimeout(5)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk or len(data) > 16384:
+                return False
+            data += chunk
+        conn.settimeout(None)
+        lines = data.split(b"\r\n\r\n", 1)[0].decode("latin-1").split("\r\n")
+        headers = {}
+        for line in lines[1:]:
+            k, _, v = line.partition(":")
+            headers[k.strip().lower()] = v.strip()
+        key = headers.get("sec-websocket-key")
+        if (not lines[0].startswith("GET ") or not key
+                or headers.get("origin") not in BRIDGE_ORIGINS):
+            conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            return False
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                      "Connection: Upgrade\r\nSec-WebSocket-Accept: "
+                      f"{accept}\r\n\r\n").encode())
+        return True
+
+    @staticmethod
+    def _recv_exact(conn, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                raise OSError("closed")
+            buf += chunk
+        return buf
+
+    def _read(self, conn):
+        """One text message (fragments joined); None when the client closes."""
+        parts = []
+        while True:
+            b0, b1 = self._recv_exact(conn, 2)
+            opcode, n = b0 & 0x0F, b1 & 0x7F
+            if n == 126:
+                n = int.from_bytes(self._recv_exact(conn, 2), "big")
+            elif n == 127:
+                n = int.from_bytes(self._recv_exact(conn, 8), "big")
+            if n > 8 << 20:
+                return None  # far beyond anything the extension sends
+            mask = self._recv_exact(conn, 4) if b1 & 0x80 else b"\0\0\0\0"
+            payload = bytes(c ^ mask[i % 4] for i, c in enumerate(self._recv_exact(conn, n)))
+            if opcode == 0x8:  # close
+                return None
+            if opcode == 0x9:  # ping
+                self._send(conn, payload, 0xA)
+                continue
+            if opcode in (0x0, 0x1):
+                parts.append(payload)
+                if b0 & 0x80:  # final fragment
+                    return b"".join(parts).decode("utf-8", "replace")
+
+    def _send(self, conn, data, opcode=0x1):
+        payload = data.encode() if isinstance(data, str) else data
+        n = len(payload)
+        if n < 126:
+            head = bytes((0x80 | opcode, n))
+        elif n < 1 << 16:
+            head = bytes((0x80 | opcode, 126)) + n.to_bytes(2, "big")
+        else:
+            head = bytes((0x80 | opcode, 127)) + n.to_bytes(8, "big")
+        with self.lock:
+            conn.sendall(head + payload)
+
+
 class Popup(Gtk.Window):
-    def __init__(self, player, on_close, queue_cache, search_state):
+    def __init__(self, player, on_close, queue_cache, search_state, bridge=None):
         super().__init__()
         self.player = player
         self.on_close = on_close
@@ -678,6 +898,12 @@ class Popup(Gtk.Window):
         # Also the daemon's: the query, its results and the tab, kept until
         # the query is cleared (closing the section or the panel keeps them).
         self.search_state = search_state
+        # Connection to the Spicetify extension: with it, Next up can be
+        # reordered (drag the grip) and songs removed from it.
+        self.bridge = bridge
+        self.queue_items = []  # what Next up shows, in its order
+        self.drag = None
+        self.queue_dirty = False  # the queue changed during a drag
         self.alive = True
         self.track_id = None
         self.art_url = None
@@ -1141,7 +1367,18 @@ class Popup(Gtk.Window):
         self.queue_cache.clear()
         self._load_queue()
 
-    def _load_queue(self, attempt=0):
+    def bridge_queue_changed(self):
+        """The client says the queue changed (here or anywhere else)."""
+        if self.drag:
+            self.queue_dirty = True  # reloaded when the drop is done
+            return
+        if self.queue_shown and not self.skip_left and not self.queue_timer:
+            self.queue_cache.clear()
+            self._load_queue(quiet=True)
+
+    def _load_queue(self, attempt=0, quiet=False):
+        """quiet: a change the bridge reported; swap the list in place, no
+        spinner, no fade."""
         if not self.alive or not self._playing() or not CFG["queue_length"]:
             return False  # paused: loaded when playback resumes (refresh_status)
         self.queue_gen += 1
@@ -1153,19 +1390,27 @@ class Popup(Gtk.Window):
         if track and cache.get("track") == track:
             self.heading_spinner.stop()
             self.heading_spinner.hide()
-            self._show_at_once(self._queue_widget(cache["items"]))
+            self._show_queue(cache["items"])
             return False
 
         # Reloading over a list that is already shown: keep it up and spin
         # beside the heading; the main spinner is only for the first load.
-        if not getattr(self.queue_content, "is_spinner", False):
+        if not quiet and not getattr(self.queue_content, "is_spinner", False):
             self.heading_spinner.show()
             self.heading_spinner.start()
 
         want = track_key(track)
+        bridge = self.bridge
 
         def fetch():
-            res = fetch_queue()
+            res = None
+            if bridge and bridge.connected:
+                try:
+                    res = fetch_queue_bridge(bridge)
+                except ApiError as e:
+                    print(f"spotify-popup: bridge: {e}", file=sys.stderr)
+            if res is None:
+                res = fetch_queue()
             if res is not None and res["current"] == want:
                 with_thumbs(res["items"])
             return res
@@ -1196,17 +1441,79 @@ class Popup(Gtk.Window):
                     self._set_artists(res["artists"])
             if not self.alive or gen != self.queue_gen:
                 return
+            if quiet:
+                if items is not None:
+                    self._show_queue(items)
+                return
+            self.queue_items = list(items or [])
             self._transition(self._queue_widget(items))
         in_thread(fetch, done)
         return False
 
+    def _show_queue(self, items):
+        """Put items up at once, unless they are what is shown already."""
+        same = lambda a, b: [(i.get("uid"), i.get("uri"), i["title"]) for i in a] == \
+            [(i.get("uid"), i.get("uri"), i["title"]) for i in b]  # noqa: E731
+        if (self.queue_items and items and same(items, self.queue_items)
+                and not getattr(self.queue_content, "is_spinner", False)):
+            return
+        self.queue_items = list(items or [])
+        self._show_at_once(self._queue_widget(items))
+
+    def _swap_cell(self, text, glyph, cls, cursor, on_press=None, on_click=None):
+        """A label that shows glyph instead of text while the pointer is on
+        it (a Stack: both take the same room, so nothing shifts)."""
+        stack = Gtk.Stack()
+        stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        stack.set_transition_duration(90)
+        plain = text
+        icon = self._label(cls=cls, ellipsize=False, xalign=0.5)
+        icon.set_text(glyph)
+        stack.add_named(plain, "text")
+        stack.add_named(icon, "icon")
+        box = Gtk.EventBox()
+        box.add(stack)
+        box.add_events(Gdk.EventMask.BUTTON_MOTION_MASK)
+
+        def hover(_b, ev, inside):
+            if not inside and ev.detail == Gdk.NotifyType.INFERIOR:
+                return
+            if not inside and self.drag:
+                return  # keep the grip up while dragging by it
+            stack.set_visible_child_name("icon" if inside else "text")
+        box.connect("enter-notify-event", hover, True)
+        box.connect("leave-notify-event", hover, False)
+        box.connect("realize", lambda b: b.get_window().set_cursor(
+            Gdk.Cursor.new_from_name(b.get_display(), cursor)))
+        if on_press:
+            box.connect("button-press-event", on_press)
+        if on_click:
+            box.connect("button-release-event",
+                        lambda _b, ev: ev.button == 1 and on_click() or False)
+        box.stack = stack
+        return box
+
     def _queue_list(self, items):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        # Only songs read from the Spotify client (through the bridge) carry
+        # the uid that moving and removing them needs.
+        editable = bool(items) and all(it.get("uid") for it in items)
+        box.nums = []
         for i, it in enumerate(items, 1):
             row = Gtk.Box(spacing=10)
             num = self._label(cls="q-num", ellipsize=False, xalign=1)
             num.set_text(str(i))
-            row.pack_start(num, False, False, 0)
+            box.nums.append(num)
+            hover = Gtk.EventBox()  # the whole row; created early for the cells
+            hover.item = it
+            if editable:
+                cell = self._swap_cell(num, "\U000f01dd", "q-grip", "grab",
+                                       on_press=lambda w, ev, h=hover: self._drag_start(w, ev, h, box))
+                cell.connect("motion-notify-event", self._drag_motion)
+                cell.connect("button-release-event", self._drag_end)
+                row.pack_start(cell, False, False, 0)
+            else:
+                row.pack_start(num, False, False, 0)
 
             thumb = rounded_pixbuf_area(CFG["thumb_size"], 4)
             self._set_thumb(thumb, it.get("thumb_path"))
@@ -1233,23 +1540,127 @@ class Popup(Gtk.Window):
             # until the row is hovered.
             d = self._label(cls="time", ellipsize=False)
             d.set_text(fmt_time(it["duration"]))
-            row.pack_end(d, False, False, 0)
+            if editable:
+                x = self._swap_cell(d, "\uf00d", "q-remove", "pointer",
+                                    on_click=lambda h=hover: self._remove_row(h, box))
+                x.set_tooltip_text("Remove from the queue")
+                row.pack_end(x, False, False, 0)
+            else:
+                row.pack_end(d, False, False, 0)
 
             play = Gtk.Button(label="\uf04b")
             play.set_relief(Gtk.ReliefStyle.NONE)
             play.set_valign(Gtk.Align.CENTER)
             play.get_style_context().add_class("q-play")
             play.set_opacity(0)
-            play.connect("clicked", lambda _b, n=i: self.play_from_queue(n))
+            # Position looked up on click: rows move.
+            play.connect("clicked", lambda _b, h=hover: self.play_from_queue(
+                box.get_children().index(h) + 1))
             row.pack_end(play, False, False, 0)
 
             row.get_style_context().add_class("q-row")
-            hover = Gtk.EventBox()
+            hover.row = row
             hover.add(row)
             hover.connect("enter-notify-event", self._row_hover, row, (play,), True)
             hover.connect("leave-notify-event", self._row_hover, row, (play,), False)
             box.pack_start(hover, False, False, 0)
         return box
+
+    # ---- reorder and remove (bridge) -------------------------------------
+
+    def _renumber(self, box):
+        for n, (h, num) in enumerate(zip(box.get_children(), box.nums), 1):
+            num.set_text(str(n))
+
+    def _drag_start(self, _w, ev, hover, box):
+        if ev.button != 1 or self.skip_left:
+            return False
+        rows = box.get_children()
+        alloc = [r.get_allocation() for r in rows]
+        pitch = (alloc[1].y - alloc[0].y) if len(alloc) > 1 else alloc[0].height + 6
+        self.drag = {"hover": hover, "box": box, "from": rows.index(hover),
+                     "to": rows.index(hover), "y0": ev.y_root, "pitch": max(1, pitch),
+                     "order": [r.item for r in rows]}
+        hover.row.get_style_context().add_class("dragging")
+        _w.get_window().set_cursor(Gdk.Cursor.new_from_name(_w.get_display(), "grabbing"))
+        return True
+
+    def _drag_motion(self, _w, ev):
+        d = self.drag
+        if not d:
+            return False
+        n = len(d["order"])
+        to = d["from"] + round((ev.y_root - d["y0"]) / d["pitch"])
+        to = max(0, min(n - 1, to))
+        if to != d["to"]:
+            d["to"] = to
+            d["box"].reorder_child(d["hover"], to)
+            self._renumber(d["box"])
+        return True
+
+    def _drag_end(self, w, ev):
+        d, self.drag = self.drag, None
+        if not d or ev.button != 1:
+            return False
+        d["hover"].row.get_style_context().remove_class("dragging")
+        w.get_window().set_cursor(Gdk.Cursor.new_from_name(w.get_display(), "grab"))
+        a = w.get_allocation()
+        if not (0 <= ev.x < a.width and 0 <= ev.y < a.height):
+            w.stack.set_visible_child_name("text")  # dropped away from the grip
+        src, dst, order = d["from"], d["to"], d["order"]
+        if src != dst:
+            it, anchor = order[src], order[dst]
+            where = "after" if dst > src else "before"
+            moved = order[:src] + order[src + 1:]
+            moved.insert(dst, it)
+            self.queue_items = moved
+            self._keep_queue(moved)
+            self.bridge.request("move", {"uid": it["uid"], "uri": it["uri"],
+                                         where: {"uid": anchor["uid"], "uri": anchor["uri"]}},
+                                self._edit_done)
+        elif self.queue_dirty:
+            self.bridge_queue_changed()
+        self.queue_dirty = False
+        return True
+
+    def _remove_row(self, hover, box):
+        if self.drag or self.skip_left:
+            return
+        it = hover.item
+        i = box.get_children().index(hover)
+        box.nums.pop(i)
+        hover.destroy()
+        self._renumber(box)
+        self.queue_items = [x for x in self.queue_items if x is not it]
+        self._keep_queue(self.queue_items)
+        self._set_queue_height(box.get_preferred_height_for_width(self.inner_w)[1])
+        self.bridge.request("remove", {"uid": it["uid"], "uri": it["uri"]}, self._edit_done)
+
+    def _keep_queue(self, items):
+        """The edited order is what the cache holds until the client's own
+        answer replaces it."""
+        if self.queue_cache.get("track") == self.track_id:
+            self.queue_cache["items"] = list(items)
+
+    def _edit_done(self, _data, err):
+        """Show what the client really has: a failed edit is undone at once.
+        A good one is followed by the client's "queue" event (a removed
+        song's place filled from further down); asking right away could
+        still get the old order, so only check later in case none comes."""
+        if err:
+            print(f"spotify-popup: queue edit: {err}", file=sys.stderr)
+        if not self.alive:
+            return
+
+        def reload():
+            if self.alive and not self.drag:
+                self.queue_cache.clear()
+                self._load_queue(quiet=True)
+            return False
+        if err:
+            reload()
+        else:
+            GLib.timeout_add(EDIT_SETTLE_MS, reload)
 
     def _row_hover(self, _w, ev, row, buttons, inside):
         # Moving onto a button is a leave into a child: still inside.
@@ -1770,6 +2181,7 @@ class Daemon:
         self.popup = None
         self.queue_cache = {}
         self.search_state = {}
+        self.bridge = Bridge(self._bridge_event)
         self.measure = PillMeasure() if hover else None
         self.state_mtime = None
         self.status = "closed"
@@ -1814,10 +2226,19 @@ class Daemon:
         self.pinned = pinned
         self.popup_rect = None
         load_settings()  # edits to the config apply from the next opening
-        self.popup = Popup(player, self._closed, self.queue_cache, self.search_state)
+        self.popup = Popup(player, self._closed, self.queue_cache, self.search_state,
+                           self.bridge)
         self.popup.show_all()
         if pinned:
             self.popup.present()  # ask for keyboard focus, so Escape works
+
+    def _bridge_event(self, event):
+        # "hello" (the extension (re)connected), "queue" (it changed): an open
+        # panel reloads Next up, now with the grips and remove buttons.
+        if event in ("hello", "queue"):
+            self.queue_cache.clear()
+            if self.popup:
+                self.popup.bridge_queue_changed()
 
     def _in_panel(self, cx, cy):
         """Pointer on the panel, wherever the config placed it (None while
