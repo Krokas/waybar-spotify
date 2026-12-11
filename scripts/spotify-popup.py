@@ -422,6 +422,7 @@ class Popup(Gtk.Window):
         self.queue_timer = None
         self.skip_left = 0
         self.skip_timer = None
+        self.queue_shown = None  # Next up is only shown (and fetched) while playing
 
         GtkLayerShell.init_for_window(self)
         GtkLayerShell.set_namespace(self, "spotify-popup")
@@ -575,6 +576,10 @@ class Popup(Gtk.Window):
         self.queue_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
         self.queue_scroll.set_shadow_type(Gtk.ShadowType.NONE)
         panel.pack_start(self.queue_scroll, False, False, 0)
+        # Hidden while paused (see refresh_status): show_all must not reveal it.
+        self.queue_section = (sep, heading_row, self.queue_scroll)
+        for w in self.queue_section:
+            w.set_no_show_all(True)
         self.queue_h = 0
         self.queue_content = None
         self.anim_gen = 0
@@ -591,6 +596,7 @@ class Popup(Gtk.Window):
         max_queue_h = dummy.get_preferred_height_for_width(inner_w)[1]
         dummy.destroy()
         panel.show_all()
+        self._set_queue_visible(True)  # measured with the queue in place
         self.set_size_request(-1, panel.get_preferred_height()[1]
                               + max(0, max_queue_h - SPINNER_H) + 4)
         panel.connect("size-allocate", self._update_input_region)
@@ -658,9 +664,31 @@ class Popup(Gtk.Window):
             GLib.source_remove(self.queue_timer)
         self.queue_timer = GLib.timeout_add(0 if first else 900, self._queue_timer_fired)
 
+    def _playing(self):
+        return self.player.props.playback_status == Playerctl.PlaybackStatus.PLAYING
+
     def refresh_status(self):
-        playing = self.player.props.playback_status == Playerctl.PlaybackStatus.PLAYING
+        playing = self._playing()
         self.playpause.set_label("\uf04c" if playing else "\uf04b")
+        if playing == self.queue_shown:
+            return
+        # Paused: nothing under the controls, and no queue requests.
+        self.queue_shown = playing
+        self._set_queue_visible(playing)
+        if playing:
+            if not self.queue_timer:  # a pending track change loads it anyway
+                self._load_queue()
+        else:
+            self.queue_gen += 1  # a fetch in flight still fills the cache, not the view
+            self.heading_spinner.stop()
+            self.heading_spinner.hide()
+
+    def _set_queue_visible(self, on):
+        for w in self.queue_section:
+            if on:
+                w.show_all()  # skips the heading spinner (no_show_all)
+            else:
+                w.hide()
 
     def tick(self):
         if not self.alive:
@@ -723,7 +751,7 @@ class Popup(Gtk.Window):
         if isinstance(viewport, Gtk.Viewport):
             viewport.set_shadow_type(Gtk.ShadowType.NONE)
         self.queue_content = widget
-        self.queue_scroll.show_all()
+        self.queue_scroll.get_child().show_all()  # the scroll itself: see _set_queue_visible
 
     def _animate(self, widget, ms, step, gen, then=None):
         """Drive step(eased 0..1) from the frame clock; stops if superseded."""
@@ -809,8 +837,8 @@ class Popup(Gtk.Window):
         self._load_queue()
 
     def _load_queue(self, attempt=0):
-        if not self.alive:
-            return False
+        if not self.alive or not self._playing():
+            return False  # paused: loaded when playback resumes (refresh_status)
         self.queue_gen += 1
         gen = self.queue_gen
         track = self.track_id
