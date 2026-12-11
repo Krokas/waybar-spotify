@@ -13,7 +13,7 @@ usage() {
   cat <<USAGE
 Usage: ${0##*/} COMMAND
 
-Panel (the drop-down with cover, controls and queue; needs no bar pill)
+Panel (the drop-down with cover, controls, search and queue; needs no bar pill)
   panel-show      open it; it stays open until hidden, Escape, or the pointer
                   has been on it and left
   panel-hide      close it
@@ -35,8 +35,8 @@ Playback
   play-pause, next, previous, restart (seek to the start of the song)
 
 Setup
-  config          show the panel's position and size settings, and their file
-  login           authorise the Spotify Web API (needed for the queue)
+  config          show the panel's settings in use, and their file
+  login           authorise the Spotify Web API (needed for the queue and search)
   help            this text
 USAGE
 }
