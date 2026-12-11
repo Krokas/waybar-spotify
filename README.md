@@ -16,6 +16,11 @@ The panel shows:
 - the album cover, title, artists and album (artists and cover open their pages in Spotify),
 - a seek bar with the elapsed and total time,
 - transport buttons and a button that brings up the Spotify window,
+- **Search**: the magnifier at the end of the transport row opens a search
+  under it. Type to find songs, albums or artists (a tab for each); hovering a
+  result shows a play button and, for songs and albums, *add to queue*. The
+  cover opens the song's album, the album or the artist in Spotify. Needs the
+  Spotify Web API, see [Queue setup](#queue-setup-optional).
 - **Next up**: the next songs in the queue (five by default), each playable
   with one click; click the heading to reload it. Needs the Spotify Web API,
   see [Queue setup](#queue-setup-optional). Shown only while playing: when
@@ -64,7 +69,7 @@ It only listens on its socket then: no polling while the panel is closed.
 |---|---|
 | `scripts/spotify-status.sh` | Waybar `custom/spotify` module. Follows `playerctl -F` and prints one JSON line per change (text, class `playing` / `paused` / `closed`). Starts `spotify-popup.py` in the background (`--panel hover`, the default, with hover; `click` without; `none` not at all) and stops it when Waybar exits. After each update it sends Waybar `SIGRTMIN+5` so the buttons refresh. |
 | `scripts/spotify-button.sh` | The three transport buttons (`prev`, `playpause`, `next`). Print nothing when no player exists, which hides them. |
-| `scripts/spotify-popup.py` | The panel's process (GTK 3, layer-shell). Takes `show` / `hide` / `toggle` / `click` on a socket (`--send CMD`; the `panel-*` commands use it). With `--hover` it also polls the pointer through Hyprland's IPC socket ten times a second (about 0.4 % CPU): resting 250 ms on the pill opens the panel, leaving pill and panel for 500 ms closes it; it measures the pill with an offscreen copy styled by Waybar's own `style.css`, so the hover area matches whatever text is shown, and does not open over fullscreen windows. Without `--hover` it polls only while the panel is open. Reads the [panel settings](#panel-position-and-size) each time it opens. Escape closes the panel. |
+| `scripts/spotify-popup.py` | The panel's process (GTK 3, layer-shell); also the Web API client for the queue and the search. Takes `show` / `hide` / `toggle` / `click` on a socket (`--send CMD`; the `panel-*` commands use it). With `--hover` it also polls the pointer through Hyprland's IPC socket ten times a second (about 0.4 % CPU): resting 250 ms on the pill opens the panel, leaving pill and panel for 500 ms closes it (not while the search is open); it measures the pill with an offscreen copy styled by Waybar's own `style.css`, so the hover area matches whatever text is shown, and does not open over fullscreen windows. Without `--hover` it polls only while the panel is open. Reads the [panel settings](#panel-position-and-size) each time it opens. Escape closes the search, then the panel. |
 | `scripts/waybar-spotify` | The command-line entry point: every action of the module (see [Commands](#commands-and-key-bindings)). The Waybar mouse actions call it too. |
 | `scripts/spotify-toggle.sh` | Shows / hides the Spotify window on `special:spotify`, launching it first if needed; pulls it back if it was dragged to a normal workspace. Takes `toggle`, `show` or `hide`. |
 
@@ -80,8 +85,8 @@ Runtime files:
 | `$XDG_RUNTIME_DIR/spotify-popup.sock` | Its command socket, mode 600 |
 | `$XDG_RUNTIME_DIR/spotify-module` | Last state and text of the pill (written by `spotify-status.sh`; read in hover mode to measure the pill) |
 | `~/.config/spotify-popup/config.ini` | Panel position and size (optional, see [Panel position and size](#panel-position-and-size)) |
-| `~/.config/spotify-popup/client_id` | Your Spotify app's client ID (queue only) |
-| `~/.local/state/spotify-popup/token.json` | OAuth tokens, mode 600 (queue only) |
+| `~/.config/spotify-popup/client_id` | Your Spotify app's client ID (queue and search only) |
+| `~/.local/state/spotify-popup/token.json` | OAuth tokens, mode 600 (queue and search only) |
 | `~/.cache/spotify-popup/` | Downloaded cover images |
 
 ## Commands and key bindings
@@ -100,7 +105,7 @@ Runtime files:
 | `waybar-spotify play-pause`, `next`, `previous` | Playback. |
 | `waybar-spotify restart` | Back to the start of the song. |
 | `waybar-spotify config` | Shows the panel's [position and size settings](#panel-position-and-size) and the file they come from. |
-| `waybar-spotify login` | One-time Spotify Web API login for the queue. |
+| `waybar-spotify login` | One-time Spotify Web API login for the queue and the search. |
 | `waybar-spotify help` | Lists the commands. |
 
 When Spotify isn't running, `panel`, `panel-show` and `panel-toggle` open the
@@ -158,10 +163,12 @@ by hand or generated from your wallpaper; the panel reads it there even
 without Waybar (or from `$WAYBAR_CONFIG_DIR`). If the file is missing, the
 panel falls back to Catppuccin Mocha.
 
-**Queue (optional)**
+**Queue and search (optional)**
 
-- A Spotify account and a (free) Spotify developer app; Premium is not
-  needed (playing a queued song is done by skipping over MPRIS).
+- A Spotify account and a (free) Spotify developer app. Premium is needed
+  only to *add* songs to the queue from the search (a Web API rule); showing
+  the queue, playing a song from it (done by skipping over MPRIS), searching
+  and playing a search result (MPRIS `OpenUri`) work without it.
 - Port `8898` free on `127.0.0.1` during the one-time login.
 
 ## Install
@@ -202,7 +209,8 @@ finds `colors.css` and `style.css`, and adjust the paths in the Waybar config.
 
 ### Queue setup (optional)
 
-MPRIS has no queue, so *Next up* reads it from the Spotify Web API:
+MPRIS has no queue or search, so *Next up* and the search use the Spotify
+Web API:
 
 1. Go to <https://developer.spotify.com/dashboard>, create an app, choose
    *Web API*, and add the redirect URI `http://127.0.0.1:8898/callback`.
@@ -212,13 +220,18 @@ MPRIS has no queue, so *Next up* reads it from the Spotify Web API:
    echo YOUR_CLIENT_ID > ~/.config/spotify-popup/client_id
    ```
 3. Log in once; the browser opens to authorise read access to your playback
-   state (`user-read-playback-state`, `user-read-currently-playing`):
+   state (`user-read-playback-state`, `user-read-currently-playing`) and
+   adding songs to your queue (`user-modify-playback-state`):
    ```sh
    waybar-spotify login
    ```
 
 The token refreshes itself afterwards. Until this is done the panel works
-without the queue and says how to set it up.
+without the queue and the search, and says how to set them up.
+
+Logged in before the search existed? Searching works with the old login, but
+*add to queue* asks you to run `waybar-spotify login` once more, to grant the
+new permission.
 
 ## Panel position and size
 
@@ -235,6 +248,7 @@ width = 380            # panel width
 cover_size = 112       # album cover
 thumb_size = 36        # covers in Next up
 queue_length = 5       # songs in Next up; 0 removes the section and its Web API requests
+search_rows = 6        # search results shown before the list scrolls
 ```
 
 - The file is read each time the panel opens, so a saved change shows the
@@ -245,6 +259,9 @@ queue_length = 5       # songs in Next up; 0 removes the section and its Web API
 - `waybar-spotify config` prints the settings in use and the file they came
   from. A bad or unknown value is reported on stderr and its default is used.
 - The panel opens on the focused monitor.
+- The window is sized up front for the open search and a full queue (Hyprland
+  squashes a panel that resizes while open); on a short screen the search
+  list gets fewer rows instead.
 - With hover, opening still starts from the pill. A panel placed away from it
   stays open while the pointer travels over, for `LEAVE_CLOSE_MS` (0.5 s).
 
@@ -256,8 +273,9 @@ Constants at the top of the files:
 - `spotify-status.sh`: `MAX_LEN` (pill text length, default 35), `SIGNAL` (5;
   must match `"signal"` of the buttons). Its `--panel` option is in
   [Ways to use it](#ways-to-use-it).
-- `spotify-popup.py`: `HOVER_OPEN_MS`, `LEAVE_CLOSE_MS`, `POLL_MS`, and the
-  panel's CSS in `CSS`.
+- `spotify-popup.py`: `HOVER_OPEN_MS`, `LEAVE_CLOSE_MS`, `POLL_MS`,
+  `SEARCH_DELAY_MS`, `SEARCH_LIMIT` (results of each kind), and the panel's
+  CSS in `CSS`.
 - `spotify-toggle.sh`: `WS` (special workspace name) and `CLASS` (window class).
 
 ## Troubleshooting
@@ -277,6 +295,12 @@ Constants at the top of the files:
   rules shown in the example.
 - **"Couldn't load the queue."**: run `waybar-spotify login` again (the token
   was revoked or the app's redirect URI doesn't match).
+- **"Adding to the queue needs a new login"**: the token predates the
+  search; run `waybar-spotify login` once more.
+- **"Adding to the queue needs Spotify Premium"**: the Web API only lets
+  Premium accounts change the queue; *play* still works.
+- **Panel stays open after the pointer left**: the search is open; Escape or
+  the magnifier shuts it.
 - **No Next up**: it is hidden while paused, and when `queue_length = 0`
   (check with `waybar-spotify config`).
 - **Panel closes right after a key opens it**: bind `panel-toggle` or

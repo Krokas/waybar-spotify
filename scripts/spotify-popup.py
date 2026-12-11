@@ -2,7 +2,8 @@
 """Drop-down Spotify panel (works with or without the waybar pill).
 
 Shows the current track with its cover, a seek bar, transport buttons and,
-if the Spotify Web API is set up, the next few songs in the queue.
+if the Spotify Web API is set up, the next few songs in the queue and a
+search (songs, albums, artists) to play them or add them to the queue.
 
 Runs as a background process. Commands reach it over a socket in
 $XDG_RUNTIME_DIR (`waybar-spotify panel-show|panel-hide|panel-toggle|panel`,
@@ -10,7 +11,7 @@ which start it if needed). With --hover (how the pill's spotify-status.sh
 starts it) it also polls the pointer through Hyprland's socket: resting on
 the pill opens the panel, leaving both pill and panel closes it.
 
-Queue setup (once):
+Queue and search setup (once):
   1. https://developer.spotify.com/dashboard -> Create app, Web API,
      redirect URI  http://127.0.0.1:8898/callback
   2. echo <client id> > ~/.config/spotify-popup/client_id
@@ -32,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -46,6 +48,10 @@ FADE_IN_MS = 220
 FADE_OUT_MS = 140
 QUEUE_RETRIES = 6       # API still on the previous song: ask again...
 QUEUE_RETRY_MS = 700    # ...this often
+SEARCH_DELAY_MS = 150   # typing pause before a search is sent (on top of
+                        # the entry's own 150 ms)
+SEARCH_LIMIT = 10       # results of each kind (songs, albums, artists)
+REVEAL_MS = 180         # search section sliding open / shut
 
 HOME = Path.home()
 # Waybar's config dir: colors.css and style.css are read from here.
@@ -75,10 +81,12 @@ DEFAULTS = {
     "cover_size": 112,     # album cover
     "thumb_size": 36,      # covers in Next up
     "queue_length": 5,     # songs in Next up (0 hides the section)
+    "search_rows": 6,      # search results shown before the list scrolls
 }
 INT_LIMITS = {"offset_x": (-10000, 10000), "offset_y": (-10000, 10000),
               "width": (240, 2000), "cover_size": (32, 600),
-              "thumb_size": (16, 200), "queue_length": (0, 20)}
+              "thumb_size": (16, 200), "queue_length": (0, 20),
+              "search_rows": (2, 20)}
 VERTICAL = ("top", "bottom")
 HORIZONTAL = ("left", "center", "right")
 CFG = dict(DEFAULTS)
@@ -121,11 +129,13 @@ def load_settings():
 
 
 REDIRECT = "http://127.0.0.1:8898/callback"
-SCOPES = "user-read-playback-state user-read-currently-playing"
+# Reading the queue, and adding to it from the search.
+SCOPES = ("user-read-playback-state user-read-currently-playing "
+          "user-modify-playback-state")
 
 
 # --------------------------------------------------------------------------
-# Spotify Web API (only for the queue; MPRIS has no queue)
+# Spotify Web API (queue and search; MPRIS has neither)
 # --------------------------------------------------------------------------
 
 def client_id():
@@ -290,6 +300,121 @@ def cached_image(url):
     return str(path)
 
 
+class ApiError(Exception):
+    """A Web API failure, worded for the panel."""
+
+
+def api(method, path, params=None):
+    """Call the Web API; the decoded JSON answer ({} when it has no body)."""
+    token = access_token()
+    if not token:
+        raise ApiError("Search needs the Spotify Web API: see \"Queue setup\" "
+                       "in the README, then run waybar-spotify login.")
+    url = "https://api.spotify.com/v1/" + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, method=method,
+                                 data=None if method == "GET" else b"",
+                                 headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            body = r.read()
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read()).get("error") or {}
+        except ValueError:
+            err = {}
+        reason = err.get("reason") if isinstance(err, dict) else None
+        if reason == "PREMIUM_REQUIRED":
+            raise ApiError("Adding to the queue needs Spotify Premium.") from e
+        if reason == "NO_ACTIVE_DEVICE" or e.code == 404 and method != "GET":
+            raise ApiError("No active Spotify device: start playing first.") from e
+        if e.code == 429:
+            raise ApiError("Spotify is rate limiting: try again in a moment.") from e
+        msg = err.get("message") if isinstance(err, dict) else None
+        raise ApiError(f"Spotify said: {msg or e.reason} ({e.code}).") from e
+    except OSError as e:
+        raise ApiError("Couldn't reach Spotify.") from e
+    try:
+        return json.loads(body) if body else {}
+    except ValueError:
+        return {}  # some write endpoints answer 200 with a non-JSON body
+
+
+def smallest_image(images):
+    return images[-1]["url"] if images else None  # Spotify lists them largest first
+
+
+def fetch_search(query):
+    """{"track": [...], "album": [...], "artist": [...]}, each item a dict:
+    title, artists [(name, uri)], sub (plain text after the artists), uri,
+    page (what the cover opens), duration (songs), thumb."""
+    data = api("GET", "search", {"q": query, "type": "track,album,artist",
+                                 "limit": SEARCH_LIMIT})
+    out = {"track": [], "album": [], "artist": []}
+    for it in (data.get("tracks") or {}).get("items") or []:
+        if not it:
+            continue
+        album = it.get("album") or {}
+        out["track"].append({
+            "title": it.get("name", ""), "artists": item_artists(it),
+            "sub": album.get("name", ""), "uri": it.get("uri"),
+            "page": album.get("uri") or it.get("uri"),
+            "duration": it.get("duration_ms", 0) // 1000,
+            "thumb": smallest_image(album.get("images") or [])})
+    for it in (data.get("albums") or {}).get("items") or []:
+        if not it:
+            continue
+        year = (it.get("release_date") or "")[:4]
+        kind = (it.get("album_type") or "album").capitalize()
+        out["album"].append({
+            "title": it.get("name", ""), "artists": item_artists(it),
+            "sub": " \u00b7 ".join(x for x in (kind, year) if x),
+            "uri": it.get("uri"), "page": it.get("uri"),
+            "thumb": smallest_image(it.get("images") or [])})
+    for it in (data.get("artists") or {}).get("items") or []:
+        if not it:
+            continue
+        genres = ", ".join((it.get("genres") or [])[:2])
+        out["artist"].append({
+            "title": it.get("name", ""), "artists": [],
+            "sub": genres or "Artist", "uri": it.get("uri"), "page": it.get("uri"),
+            "thumb": smallest_image(it.get("images") or [])})
+    return out
+
+
+def can_modify_playback():
+    """Was the token granted the scope to add to the queue? Tokens from
+    before the search existed were not."""
+    try:
+        scope = json.loads(TOKEN_FILE.read_text()).get("scope")
+    except (OSError, ValueError):
+        return True  # let the API answer
+    return scope is None or "user-modify-playback-state" in scope.split()
+
+
+def add_to_queue(uri):
+    """Queue a song, or every song of an album, in order. Returns the count."""
+    if not can_modify_playback():
+        raise ApiError("Adding to the queue needs a new login: run "
+                       "waybar-spotify login, then try again.")
+    _, kind, ident = (uri.split(":") + ["", ""])[:3]  # spotify:album:ID
+    if kind == "album":
+        uris, path = [], f"albums/{ident}/tracks"
+        params = {"limit": 50}
+        while path:
+            page = api("GET", path, params)
+            uris += [t["uri"] for t in page.get("items") or [] if t and t.get("uri")]
+            nxt = page.get("next")
+            path = nxt.split("/v1/", 1)[1] if nxt else None
+            params = None  # the next link carries them
+    else:
+        uris = [uri]
+    for u in uris:
+        api("POST", "me/player/queue", {"uri": u})
+    return len(uris)
+
+
 if len(sys.argv) > 1 and sys.argv[1] == "--login":
     login()
     sys.exit(0)
@@ -394,6 +519,32 @@ scale slider { min-width: 10px; min-height: 10px; margin: -4px; border-radius: 5
 #hint { color: @overlay0; font-size: 11px; }
 #queue, #queue viewport { background: transparent; border: none; box-shadow: none; }
 #queue spinner { color: @accent; }
+/* Search: toggled by the button at the end of the transport row */
+#controls #search-btn { color: @overlay0; padding: 2px 8px; }
+#controls #search-btn label { font-size: 15px; }
+#controls #search-btn:hover, #controls #search-btn.active { color: @accent; }
+#controls #search-btn.active { background: alpha(@accent, 0.15); }
+#search { margin-top: 8px; }
+#search-entry {
+  background: alpha(@surface0, 0.7); color: @text; caret-color: @accent;
+  border: 1px solid alpha(@accent, 0.2); border-radius: 8px;
+  box-shadow: none; padding: 2px 8px; min-height: 28px;
+}
+#search-entry:focus { border-color: alpha(@accent, 0.6); }
+#search-entry image { color: @overlay0; }
+#search-entry selection { background: alpha(@accent, 0.35); color: @text; }
+.s-tab {
+  background: transparent; border: none; box-shadow: none; outline: none;
+  color: @subtext; padding: 1px 10px; min-height: 0; border-radius: 8px;
+}
+.s-tab label { font-size: 12px; }
+.s-tab:hover { color: @accent; }
+.s-tab.active { background: alpha(@accent, 0.15); color: @accent; }
+#tabs spinner { color: @accent; }
+#results, #results viewport { background: transparent; border: none; box-shadow: none; }
+#results scrollbar { background: transparent; border: none; }
+#results scrollbar slider { background: alpha(@accent, 0.35); min-width: 4px; border: none; }
+.q-play.done { color: @accent; }
 """
 
 FALLBACK_COLORS = b"""
@@ -493,6 +644,28 @@ def in_thread(fn, done):
     threading.Thread(target=work, daemon=True).start()
 
 
+def api_thread(fn, done):
+    """As in_thread, but done(result, error message or None)."""
+    def wrapped():
+        try:
+            return fn(), None
+        except ApiError as e:
+            return None, str(e)
+    in_thread(wrapped, lambda r: done(*(r or (None, "Something went wrong."))))
+
+
+def available_height():
+    """Height Hyprland leaves for layer surfaces on the focused monitor, in
+    logical px, or None if it can't be asked."""
+    try:
+        mon = next(m for m in hypr("j/monitors") if m.get("focused"))
+    except Exception:  # not Hyprland, socket hiccup...
+        return None
+    h = mon["height"] if mon.get("transform", 0) % 2 == 0 else mon["width"]
+    reserved = mon.get("reserved") or [0, 0, 0, 0]  # left, top, right, bottom
+    return int(h / (mon.get("scale") or 1)) - reserved[1] - reserved[3]
+
+
 class Popup(Gtk.Window):
     def __init__(self, player, on_close, queue_cache):
         super().__init__()
@@ -548,6 +721,8 @@ class Popup(Gtk.Window):
 
     def _on_destroy(self, *_):
         self.alive = False
+        if self.search_timer:
+            GLib.source_remove(self.search_timer)
         for h in self.handlers:
             self.player.disconnect(h)
         self.on_close()
@@ -623,10 +798,14 @@ class Popup(Gtk.Window):
         times.pack_end(self.len_lbl, False, False, 0)
         progress.pack_start(times, False, False, 0)
 
-        # Transport
-        controls = Gtk.Box(spacing=6)
+        # Transport, centred; the search toggle at the right end of the row.
+        # The search section slides open right under it (own box: no panel
+        # spacing while it is shut).
+        controls_area = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        panel.pack_start(controls_area, False, False, 0)
+        controls = Gtk.Box()
         controls.set_name("controls")
-        controls.set_halign(Gtk.Align.CENTER)
+        transport = Gtk.Box(spacing=6)
         for glyph, name, cb in (("\uf048", "prev", lambda *_: self.player.previous()),
                                 ("\uf04c", "playpause", lambda *_: self.player.play_pause()),
                                 ("\uf051", "next", lambda *_: self.player.next())):
@@ -634,10 +813,18 @@ class Popup(Gtk.Window):
             b.set_name(name)
             b.set_relief(Gtk.ReliefStyle.NONE)
             b.connect("clicked", cb)
-            controls.pack_start(b, False, False, 0)
+            transport.pack_start(b, False, False, 0)
             if name == "playpause":
                 self.playpause = b
-        panel.pack_start(controls, False, False, 0)
+        controls.set_center_widget(transport)
+        self.search_btn = Gtk.Button(label="\uf002")
+        self.search_btn.set_name("search-btn")
+        self.search_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.search_btn.set_tooltip_text("Search songs, albums and artists")
+        self.search_btn.connect("clicked", lambda *_: self.toggle_search())
+        controls.pack_end(self.search_btn, False, False, 0)
+        controls_area.pack_start(controls, False, False, 0)
+        self._build_search(controls_area)
 
         # Queue
         sep = Gtk.Box()
@@ -692,8 +879,20 @@ class Popup(Gtk.Window):
         dummy.destroy()
         panel.show_all()
         self._set_queue_visible(CFG["queue_length"] > 0)  # measured with the queue in place
-        self.set_size_request(-1, panel.get_preferred_height()[1]
-                              + max(0, max_queue_h - SPINNER_H) + 4)
+        # Room for the search section too, opened at its tallest; on a short
+        # screen its result list gets fewer rows before it scrolls.
+        search_h = self._measure_search(inner_w)
+        height = (panel.get_preferred_height()[1] + max(0, max_queue_h - SPINNER_H)
+                  + search_h + 4)
+        avail = available_height()
+        if avail:
+            over = height - (avail - CFG["offset_y"])
+            cut = min(max(0, over), self.results_max_h - 2 * self.result_row_h)
+            if cut > 0:
+                self.results_max_h -= cut
+                height -= cut
+        self.results_scroll.set_max_content_height(self.results_max_h)
+        self.set_size_request(-1, height)
         panel.connect("size-allocate", self._update_input_region)
 
     # ---- state -----------------------------------------------------------
@@ -1042,18 +1241,322 @@ class Popup(Gtk.Window):
             row.get_style_context().add_class("q-row")
             hover = Gtk.EventBox()
             hover.add(row)
-            hover.connect("enter-notify-event", self._row_hover, row, play, True)
-            hover.connect("leave-notify-event", self._row_hover, row, play, False)
+            hover.connect("enter-notify-event", self._row_hover, row, (play,), True)
+            hover.connect("leave-notify-event", self._row_hover, row, (play,), False)
             box.pack_start(hover, False, False, 0)
         return box
 
-    def _row_hover(self, _w, ev, row, play, inside):
-        # Moving onto the play button is a leave into a child: still inside.
+    def _row_hover(self, _w, ev, row, buttons, inside):
+        # Moving onto a button is a leave into a child: still inside.
         if not inside and ev.detail == Gdk.NotifyType.INFERIOR:
             return
         ctx = row.get_style_context()
         (ctx.add_class if inside else ctx.remove_class)("hover")
-        play.set_opacity(1 if inside else 0)
+        for b in buttons:
+            if not b.get_style_context().has_class("done"):
+                b.set_opacity(1 if inside else 0)
+
+    # ---- search ----------------------------------------------------------
+
+    KINDS = (("track", "Songs"), ("album", "Albums"), ("artist", "Artists"))
+
+    def _build_search(self, parent):
+        self.search_open = False
+        self.search_gen = 0
+        self.search_timer = None
+        self.search_query = ""
+        self.search_results = None  # fetch_search() answer for search_query
+        self.search_error = None
+        self.search_kind = "track"
+
+        rev = Gtk.Revealer()
+        rev.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
+        rev.set_transition_duration(REVEAL_MS)
+        rev.set_no_show_all(True)  # shown when opened (toggle_search)
+        rev.connect("notify::child-revealed", self._search_revealed)
+        parent.pack_start(rev, False, False, 0)
+        self.search_rev = rev
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_name("search")
+        rev.add(box)
+        self.search_box = box
+
+        entry = Gtk.SearchEntry()
+        entry.set_name("search-entry")
+        entry.set_placeholder_text("Search songs, albums or artists")
+        entry.connect("search-changed", self._search_changed)
+        entry.connect("activate", lambda *_: self._search_now())
+        box.pack_start(entry, False, False, 0)
+        self.search_entry = entry
+
+        tabs = Gtk.Box(spacing=4)
+        tabs.set_name("tabs")
+        self.search_tabs = {}
+        for kind, label in self.KINDS:
+            b = Gtk.Button(label=label)
+            b.get_style_context().add_class("s-tab")
+            b.set_relief(Gtk.ReliefStyle.NONE)
+            b.set_can_focus(False)  # typing stays in the entry
+            b.connect("clicked", lambda _b, k=kind: self._set_search_kind(k))
+            tabs.pack_start(b, False, False, 0)
+            self.search_tabs[kind] = b
+        self.search_tabs["track"].get_style_context().add_class("active")
+        self.search_spinner = Gtk.Spinner()
+        self.search_spinner.set_size_request(12, 12)
+        tabs.pack_end(self.search_spinner, False, False, 4)
+        box.pack_start(tabs, False, False, 0)
+
+        self.search_hint = self._label("hint", ellipsize=False)
+        self.search_hint.set_line_wrap(True)
+        box.pack_start(self.search_hint, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_name("results")
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_shadow_type(Gtk.ShadowType.NONE)
+        scroll.set_propagate_natural_height(True)  # up to max_content_height
+        box.pack_start(scroll, False, False, 0)
+        self.results_scroll = scroll
+
+        box.show_all()
+        for w in (self.search_spinner, self.search_hint, scroll):
+            w.set_no_show_all(True)
+            w.hide()
+
+    def _measure_search(self, inner_w):
+        """Height of the open search section at its tallest (a full result
+        list and a two-line message); sets results_max_h on the way."""
+        row = {"title": "x", "artists": [("x", None)], "sub": "x", "uri": "",
+               "page": "", "duration": 0}
+        one = self._results_list([row], "track")
+        full = self._results_list([row] * CFG["search_rows"], "track")
+        one.show_all()
+        full.show_all()
+        self.result_row_h = one.get_preferred_height_for_width(inner_w)[1]
+        self.results_max_h = full.get_preferred_height_for_width(inner_w)[1]
+        one.destroy()
+        full.destroy()
+        # The result list's own share is added by hand: an empty scrolled
+        # window doesn't measure as its content height.
+        self.search_hint.set_text("x\nx")
+        self.search_hint.show()
+        h = self.search_box.get_preferred_height_for_width(inner_w)[1]
+        self.search_hint.hide()
+        self.search_hint.set_text("")
+        return h + self.search_box.get_spacing() + self.results_max_h
+
+    def toggle_search(self):
+        self.search_open = not self.search_open
+        ctx = self.search_btn.get_style_context()
+        if self.search_open:
+            ctx.add_class("active")
+            self.search_rev.show()
+            self.search_rev.set_reveal_child(True)
+            self.present()  # keyboard focus, also when it opened on hover
+            self.search_entry.grab_focus()
+        else:
+            ctx.remove_class("active")
+            self.search_rev.set_reveal_child(False)
+
+    def _search_revealed(self, rev, _pspec):
+        if not rev.get_child_revealed() and not self.search_open:
+            rev.hide()  # shut: takes no room at all
+
+    def _search_changed(self, _entry):
+        if self.search_timer:
+            GLib.source_remove(self.search_timer)
+        self.search_timer = GLib.timeout_add(SEARCH_DELAY_MS, self._search_now)
+
+    def _search_now(self):
+        if self.search_timer:
+            GLib.source_remove(self.search_timer)
+            self.search_timer = None
+        query = self.search_entry.get_text().strip()
+        if query == self.search_query and (self.search_results or not query):
+            return False  # nothing new (Enter on the same text)
+        self.search_gen += 1
+        gen = self.search_gen
+        self.search_query = query
+        self.search_results = None
+        self.search_error = None
+        if not query:
+            self.search_spinner.stop()
+            self.search_spinner.hide()
+            self._show_results()
+            return False
+        self.search_spinner.show()
+        self.search_spinner.start()
+
+        def done(res, err):
+            if not self.alive or gen != self.search_gen:
+                return  # superseded by newer typing
+            self.search_spinner.stop()
+            self.search_spinner.hide()
+            self.search_results, self.search_error = res, err
+            self._show_results()
+            if res:
+                self._fetch_thumbs(res, gen)
+        api_thread(lambda: fetch_search(query), done)
+        return False
+
+    def _set_search_kind(self, kind):
+        self.search_kind = kind
+        self._show_results()
+        self.search_entry.grab_focus_without_selecting()
+
+    def _search_message(self, text):
+        self.search_hint.set_text(text or "")
+        self.search_hint.set_visible(bool(text))
+
+    def _show_results(self):
+        for kind, b in self.search_tabs.items():
+            ctx = b.get_style_context()
+            (ctx.add_class if kind == self.search_kind else ctx.remove_class)("active")
+        old = self.results_scroll.get_child()
+        if old:
+            self.results_scroll.remove(old)
+            old.destroy()
+        res = self.search_results
+        items = res[self.search_kind] if res else []
+        if self.search_error:
+            self._search_message(self.search_error)
+        elif res is not None and not items:
+            name = dict(self.KINDS)[self.search_kind].lower()
+            self._search_message(f"No {name} found.")
+        else:
+            self._search_message(None)
+        if not items:
+            self.results_scroll.hide()
+            return
+        self.results_scroll.add(self._results_list(items, self.search_kind))
+        viewport = self.results_scroll.get_child()
+        viewport.set_shadow_type(Gtk.ShadowType.NONE)
+        viewport.show_all()
+        self.results_scroll.get_vadjustment().set_value(0)
+        self.results_scroll.show()
+
+    def _results_list(self, items, kind):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        size = CFG["thumb_size"]
+        for it in items:
+            row = Gtk.Box(spacing=10)
+            row.get_style_context().add_class("q-row")
+            # Artists get round pictures, as in Spotify.
+            thumb = rounded_pixbuf_area(size, size // 2 if kind == "artist" else 4)
+            it["_area"] = thumb  # where _thumb_ready puts the cover
+            if it.get("thumb_path"):
+                self._set_thumb(thumb, it["thumb_path"])
+            row.pack_start(clickable(thumb, lambda u=it["page"]: self._open_uri(None, u)),
+                           False, False, 0)
+
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            text.set_valign(Gtk.Align.CENTER)
+            t = self._label(cls="q-title", width=34)
+            t.set_text(it["title"])
+            a = self._label(cls="q-artist", width=40)
+            sub = GLib.markup_escape_text(it.get("sub") or "")
+            links = artist_markup(it.get("artists") or [])
+            a.set_markup(" \u00b7 ".join(x for x in (links, sub) if x))
+            a.connect("activate-link", self._open_uri)
+            text.pack_start(t, False, False, 0)
+            text.pack_start(a, False, False, 0)
+            row.pack_start(text, True, True, 0)
+
+            if kind == "track":
+                d = self._label(cls="time", ellipsize=False)
+                d.set_text(fmt_time(it.get("duration", 0)))
+                row.pack_end(d, False, False, 0)
+            # Shown on hover, as in Next up: play, and (not for artists)
+            # add to the queue.
+            buttons = []
+            if kind != "artist":
+                q = Gtk.Button(label="\U000f0412")
+                q.set_tooltip_text("Add to queue" if kind == "track"
+                                   else "Add the album to the queue")
+                q.connect("clicked", lambda b, u=it["uri"]: self._queue_uri(u, b))
+                buttons.append(q)
+            p = Gtk.Button(label="\uf04b")
+            p.set_tooltip_text("Play")
+            p.connect("clicked", lambda _b, u=it["uri"]: self._play_uri(u))
+            buttons.append(p)
+            for b in buttons:
+                b.set_relief(Gtk.ReliefStyle.NONE)
+                b.set_valign(Gtk.Align.CENTER)
+                b.set_can_focus(False)
+                b.get_style_context().add_class("q-play")
+                b.set_opacity(0)
+                row.pack_end(b, False, False, 0)
+
+            hover = Gtk.EventBox()
+            hover.add(row)
+            hover.connect("enter-notify-event", self._row_hover, row, buttons, True)
+            hover.connect("leave-notify-event", self._row_hover, row, buttons, False)
+            box.pack_start(hover, False, False, 0)
+        return box
+
+    def _fetch_thumbs(self, res, gen):
+        """Covers in the background, the shown kind first; each appears as
+        it arrives."""
+        order = [self.search_kind] + [k for k, _ in self.KINDS if k != self.search_kind]
+        items = [it for k in order for it in res[k] if it.get("thumb")]
+
+        def work():
+            for it in items:
+                if not self.alive or gen != self.search_gen:
+                    return
+                try:
+                    path = cached_image(it["thumb"])
+                except Exception as e:
+                    print(f"spotify-popup: {e}", file=sys.stderr)
+                    continue
+                GLib.idle_add(self._thumb_ready, it, path)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _thumb_ready(self, it, path):
+        it["thumb_path"] = path
+        if it.get("_area") is not None:
+            self._set_thumb(it["_area"], path)
+        return False
+
+    def _play_uri(self, uri):
+        """Play a song, album or artist: MPRIS OpenUri, which needs neither
+        Premium nor the Web API."""
+        try:
+            self.player.open(uri)
+        except GLib.Error as e:
+            self._search_message(f"Couldn't play it: {e.message}")
+
+    def _queue_uri(self, uri, button):
+        button.set_sensitive(False)
+
+        def done(count, err):
+            if not self.alive:
+                return
+            button.set_sensitive(True)
+            self._search_message(err)
+            if err:
+                return
+            ctx = button.get_style_context()
+            ctx.add_class("done")
+            button.set_label("\uf00c")
+            button.set_tooltip_text("Added" if count == 1 else f"Added {count} songs")
+            button.set_opacity(1)
+
+            def restore():
+                ctx.remove_class("done")
+                button.set_label("\U000f0412")
+                return False
+            GLib.timeout_add(2000, restore)
+            # Show it in Next up (the API takes a moment to list it).
+            GLib.timeout_add(500, self._reload_queue_after_add)
+        api_thread(lambda: add_to_queue(uri), done)
+
+    def _reload_queue_after_add(self):
+        if self.alive:
+            self.queue_cache.clear()
+            self.refresh_queue()
+        return False
 
     # ---- play from the queue ---------------------------------------------
 
@@ -1126,7 +1629,13 @@ class Popup(Gtk.Window):
 
     def _on_key(self, _w, ev):
         if ev.keyval == Gdk.KEY_Escape:
-            self.destroy()
+            # Shuts the search first, then the panel.
+            if self.search_open:
+                self.toggle_search()
+            else:
+                self.destroy()
+            return True
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -1340,7 +1849,9 @@ class Daemon:
         in_panel = self._in_panel(cur["x"], cur["y"])
         if in_panel is None:
             return  # just opening: neither touched (unpins) nor left (closes)
-        if on_pill or in_panel:
+        if self.popup.search_open:
+            self.away = 0  # typing a search: stays open wherever the pointer is
+        elif on_pill or in_panel:
             self.away = 0
             self.pinned = False  # touched: from now on it closes on leave
         elif not self.pinned:
