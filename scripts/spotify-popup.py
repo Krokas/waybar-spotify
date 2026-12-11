@@ -27,6 +27,7 @@ import base64
 import cairo
 import hashlib
 import json
+import math
 import os
 import secrets
 import signal
@@ -553,7 +554,9 @@ scale slider { min-width: 10px; min-height: 10px; margin: -4px; border-radius: 5
 /* Next up with the Spicetify bridge: grip on the number, x on the time */
 .q-grip   { color: @accent; font-size: 20px; min-width: 14px; }
 .q-remove { color: @red; font-size: 12px; }
-.q-row.dragging { background-color: alpha(@accent, 0.15); }
+/* Solid, so the rows it passes over don't show through */
+.q-row.dragging { background-color: mix(@base, @accent, 0.16);
+                  box-shadow: 0 3px 10px alpha(black, 0.45); }
 """
 
 FALLBACK_COLORS = b"""
@@ -573,8 +576,10 @@ def fmt_time(sec):
 
 
 def rounded_pixbuf_area(size, radius):
-    """A DrawingArea that paints a pixbuf with rounded corners."""
-    area = Gtk.DrawingArea()
+    """A widget that paints a pixbuf with rounded corners. A plain Box, not
+    a DrawingArea: windowless widgets are painted in their container's
+    order, which lets a dragged row in Next up pass over the others."""
+    area = Gtk.Box()
     area.set_size_request(size, size)
     area.pixbuf = None
 
@@ -604,6 +609,7 @@ def clickable(widget, on_click):
     """Wrap widget in an EventBox: hand cursor, widget.hover while the
     pointer is over it (drawn by rounded_pixbuf_area), on_click on release."""
     box = Gtk.EventBox()
+    box.set_visible_window(False)  # input only: see rounded_pixbuf_area
     box.add(widget)
 
     def hover(_b, ev, inside):
@@ -611,14 +617,124 @@ def clickable(widget, on_click):
             return
         widget.hover = inside
         widget.queue_draw()
+        set_cursor(box, "pointer" if inside else None)
 
     box.connect("enter-notify-event", hover, True)
     box.connect("leave-notify-event", hover, False)
     box.connect("button-release-event",
                 lambda _b, ev: ev.button == 1 and on_click())
-    box.connect("realize", lambda b: b.get_window().set_cursor(
-        Gdk.Cursor.new_from_name(b.get_display(), "pointer")))
     return box
+
+
+def set_cursor(widget, name):
+    """Cursor over a windowless widget: its window is its parent's, so the
+    cursor is set while the pointer is on it and taken back on leaving."""
+    win = widget.get_window()
+    if win:
+        win.set_cursor(Gdk.Cursor.new_from_name(widget.get_display(), name)
+                       if name else None)
+
+
+class SlideList(Gtk.Fixed):
+    """Rows stacked like a vertical Box, but placed by hand so that they
+    glide: a dragged row follows the pointer, the others slide to their new
+    places (also up into a removed row's). The dragged row is painted last,
+    over the rest."""
+
+    TAU_MS = 55  # how quickly rows close in on their place (time constant)
+
+    def __init__(self, width, spacing):
+        super().__init__()
+        self.width, self.spacing = width, spacing
+        self.rows = []  # in their order, which a drag changes
+        self.pitch = 1
+        self.dragged = None
+        self.dragging = False
+        self.last_frame = None
+
+    def add_row(self, row):
+        row.set_size_request(self.width, -1)
+        row.show_all()
+        h = row.get_preferred_height_for_width(self.width)[1]
+        self.pitch = max(self.pitch, h + self.spacing)
+        self.rows.append(row)
+        row.cur_y = (len(self.rows) - 1) * self.pitch
+        self.put(row, 0, row.cur_y)
+        for i, r in enumerate(self.rows):  # a taller row spaces all out
+            r.cur_y = i * self.pitch
+            self.move(r, 0, r.cur_y)
+
+    def index(self, row):
+        return self.rows.index(row)
+
+    def remove_row(self, row):
+        self.rows.remove(row)
+        if row is self.dragged:
+            self.dragged = None
+        row.destroy()
+        self._animate()
+
+    def drag_begin(self, row, y_root):
+        self.dragged, self.dragging = row, True
+        self.grab = (row.cur_y, y_root)
+
+    def drag_motion(self, y_root):
+        """Move the dragged row with the pointer; True if its place changed."""
+        row = self.dragged
+        y0, p0 = self.grab
+        y = max(0, min((len(self.rows) - 1) * self.pitch, y0 + y_root - p0))
+        row.cur_y = y
+        self.move(row, 0, round(y))
+        to = round(y / self.pitch)
+        if to == self.rows.index(row):
+            return False
+        self.rows.remove(row)
+        self.rows.insert(to, row)
+        self._animate()
+        return True
+
+    def drag_end(self):
+        self.dragging = False
+        self._animate()  # the dragged row settles into its place too
+
+    def _animate(self):
+        if not getattr(self, "ticking", False):
+            self.ticking = True
+            self.last_frame = None
+            self.add_tick_callback(self._tick)
+
+    def _tick(self, _w, clock):
+        now = clock.get_frame_time() / 1000
+        dt = 16 if self.last_frame is None else max(1, now - self.last_frame)
+        self.last_frame = now
+        k = 1 - math.exp(-dt / self.TAU_MS)
+        moving = False
+        for i, row in enumerate(self.rows):
+            if row is self.dragged and self.dragging:
+                continue  # with the pointer
+            target = i * self.pitch
+            d = target - row.cur_y
+            if abs(d) < 0.5:
+                row.cur_y = target
+            else:
+                row.cur_y += d * k
+                moving = True
+            self.move(row, 0, round(row.cur_y))
+        if not moving:
+            self.ticking = False
+            if not self.dragging:
+                self.dragged = None
+            return False
+        return True
+
+    def do_draw(self, cr):
+        top = self.dragged
+        for row in self.rows:
+            if row is not top:
+                self.propagate_draw(row, cr)
+        if top is not None and top.get_parent() is self:
+            self.propagate_draw(top, cr)
+        return False
 
 
 def load_scaled(path, size):
@@ -1467,50 +1583,61 @@ class Popup(Gtk.Window):
 
     def _swap_cell(self, text, glyph, cls, cursor, on_press=None, on_click=None):
         """A label that shows glyph instead of text while the pointer is on
-        it (a Stack: both take the same room, so nothing shifts)."""
-        stack = Gtk.Stack()
-        stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        stack.set_transition_duration(90)
-        plain = text
+        it. Both are kept in one box sized for the larger, so nothing shifts
+        (no Stack: it has its own window, see rounded_pixbuf_area)."""
         icon = self._label(cls=cls, ellipsize=False, xalign=0.5)
         icon.set_text(glyph)
-        stack.add_named(plain, "text")
-        stack.add_named(icon, "icon")
+        inner = Gtk.Box()
+        inner.pack_start(text, True, True, 0)
+        inner.pack_start(icon, True, True, 0)
+        inner.show_all()
+        w = max(text.get_preferred_width()[1], icon.get_preferred_width()[1])
+        h = max(text.get_preferred_height()[1], icon.get_preferred_height()[1])
+        inner.set_size_request(w, h)
+        icon.hide()
+        icon.set_no_show_all(True)
         box = Gtk.EventBox()
-        box.add(stack)
+        box.set_visible_window(False)
+        box.add(inner)
         box.add_events(Gdk.EventMask.BUTTON_MOTION_MASK)
+
+        def show_icon(on):
+            text.set_visible(not on)
+            icon.set_visible(on)
+        box.show_icon = show_icon
 
         def hover(_b, ev, inside):
             if not inside and ev.detail == Gdk.NotifyType.INFERIOR:
                 return
-            if not inside and self.drag:
-                return  # keep the grip up while dragging by it
-            stack.set_visible_child_name("icon" if inside else "text")
+            if self.drag:
+                return  # the grip and its cursor stay while dragging by it
+            show_icon(inside)
+            set_cursor(box, cursor if inside else None)
         box.connect("enter-notify-event", hover, True)
         box.connect("leave-notify-event", hover, False)
-        box.connect("realize", lambda b: b.get_window().set_cursor(
-            Gdk.Cursor.new_from_name(b.get_display(), cursor)))
         if on_press:
             box.connect("button-press-event", on_press)
         if on_click:
             box.connect("button-release-event",
                         lambda _b, ev: ev.button == 1 and on_click() or False)
-        box.stack = stack
         return box
 
     def _queue_list(self, items):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         # Only songs read from the Spotify client (through the bridge) carry
-        # the uid that moving and removing them needs.
+        # the uid that moving and removing them needs; their rows can glide.
         editable = bool(items) and all(it.get("uid") for it in items)
-        box.nums = []
+        if editable:
+            box = SlideList(self.inner_w, 6)
+        else:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         for i, it in enumerate(items, 1):
             row = Gtk.Box(spacing=10)
             num = self._label(cls="q-num", ellipsize=False, xalign=1)
             num.set_text(str(i))
-            box.nums.append(num)
             hover = Gtk.EventBox()  # the whole row; created early for the cells
+            hover.set_visible_window(False)  # see rounded_pixbuf_area
             hover.item = it
+            hover.num = num
             if editable:
                 num.set_xalign(0.5)  # same centre as the grip that replaces it
                 cell = self._swap_cell(num, "\U000f01dd", "q-grip", "grab",
@@ -1561,7 +1688,7 @@ class Popup(Gtk.Window):
             play.set_opacity(0)
             # Position looked up on click: rows move.
             play.connect("clicked", lambda _b, h=hover: self.play_from_queue(
-                box.get_children().index(h) + 1))
+                (box.index(h) if editable else box.get_children().index(h)) + 1))
             row.pack_end(play, False, False, 0)
 
             row.get_style_context().add_class("q-row")
@@ -1569,58 +1696,52 @@ class Popup(Gtk.Window):
             hover.add(row)
             hover.connect("enter-notify-event", self._row_hover, row, (play,), True)
             hover.connect("leave-notify-event", self._row_hover, row, (play,), False)
-            box.pack_start(hover, False, False, 0)
+            if editable:
+                box.add_row(hover)
+            else:
+                box.pack_start(hover, False, False, 0)
         return box
 
     # ---- reorder and remove (bridge) -------------------------------------
 
     def _renumber(self, box):
-        for n, (h, num) in enumerate(zip(box.get_children(), box.nums), 1):
-            num.set_text(str(n))
+        for n, h in enumerate(box.rows, 1):
+            h.num.set_text(str(n))
 
-    def _drag_start(self, _w, ev, hover, box):
+    def _drag_start(self, w, ev, hover, box):
         if ev.button != 1 or self.skip_left:
             return False
-        rows = box.get_children()
-        alloc = [r.get_allocation() for r in rows]
-        pitch = (alloc[1].y - alloc[0].y) if len(alloc) > 1 else alloc[0].height + 6
-        self.drag = {"hover": hover, "box": box, "from": rows.index(hover),
-                     "to": rows.index(hover), "y0": ev.y_root, "pitch": max(1, pitch),
-                     "order": [r.item for r in rows]}
+        i = box.index(hover)
+        self.drag = {"hover": hover, "box": box, "from": i,
+                     "order": [r.item for r in box.rows]}
+        box.drag_begin(hover, ev.y_root)
         hover.row.get_style_context().add_class("dragging")
-        _w.get_window().set_cursor(Gdk.Cursor.new_from_name(_w.get_display(), "grabbing"))
+        set_cursor(w, "grabbing")
         return True
 
     def _drag_motion(self, _w, ev):
         d = self.drag
-        if not d:
-            return False
-        n = len(d["order"])
-        to = d["from"] + round((ev.y_root - d["y0"]) / d["pitch"])
-        to = max(0, min(n - 1, to))
-        if to != d["to"]:
-            d["to"] = to
-            d["box"].reorder_child(d["hover"], to)
+        if d and d["box"].drag_motion(ev.y_root):
             self._renumber(d["box"])
-        return True
+        return bool(d)
 
     def _drag_end(self, w, ev):
         d, self.drag = self.drag, None
         if not d or ev.button != 1:
             return False
-        d["hover"].row.get_style_context().remove_class("dragging")
-        w.get_window().set_cursor(Gdk.Cursor.new_from_name(w.get_display(), "grab"))
+        box, hover = d["box"], d["hover"]
+        box.drag_end()
+        hover.row.get_style_context().remove_class("dragging")
         a = w.get_allocation()
-        if not (0 <= ev.x < a.width and 0 <= ev.y < a.height):
-            w.stack.set_visible_child_name("text")  # dropped away from the grip
-        src, dst, order = d["from"], d["to"], d["order"]
+        inside = 0 <= ev.x < a.width and 0 <= ev.y < a.height
+        w.show_icon(inside)  # dropped away from the grip: back to the number
+        set_cursor(w, "grab" if inside else None)
+        src, dst, order = d["from"], box.index(hover), d["order"]
         if src != dst:
             it, anchor = order[src], order[dst]
             where = "after" if dst > src else "before"
-            moved = order[:src] + order[src + 1:]
-            moved.insert(dst, it)
-            self.queue_items = moved
-            self._keep_queue(moved)
+            self.queue_items = [r.item for r in box.rows]
+            self._keep_queue(self.queue_items)
             self.bridge.request("move", {"uid": it["uid"], "uri": it["uri"],
                                          where: {"uid": anchor["uid"], "uri": anchor["uri"]}},
                                 self._edit_done)
@@ -1633,13 +1754,12 @@ class Popup(Gtk.Window):
         if self.drag or self.skip_left:
             return
         it = hover.item
-        i = box.get_children().index(hover)
-        box.nums.pop(i)
-        hover.destroy()
+        set_cursor(hover, None)
+        box.remove_row(hover)  # the rows below slide up
         self._renumber(box)
         self.queue_items = [x for x in self.queue_items if x is not it]
         self._keep_queue(self.queue_items)
-        self._set_queue_height(box.get_preferred_height_for_width(self.inner_w)[1])
+        self._set_queue_height(max(0, len(box.rows) * box.pitch - box.spacing))
         self.bridge.request("remove", {"uid": it["uid"], "uri": it["uri"]}, self._edit_done)
 
     def _keep_queue(self, items):
