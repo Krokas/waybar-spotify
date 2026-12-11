@@ -686,7 +686,11 @@ class Popup(Gtk.Window):
     def _set_queue_visible(self, on):
         for w in self.queue_section:
             if on:
-                w.show_all()  # skips the heading spinner (no_show_all)
+                # show_all() is a no-op on a no_show_all widget: lift the
+                # flag for the call (the heading spinner keeps its own).
+                w.set_no_show_all(False)
+                w.show_all()
+                w.set_no_show_all(True)
             else:
                 w.hide()
 
