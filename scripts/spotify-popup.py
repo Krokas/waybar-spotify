@@ -1300,10 +1300,10 @@ class Popup(Gtk.Window):
         entry.set_name("search-entry")
         entry.set_placeholder_text("Search songs, albums or artists")
         entry.connect("search-changed", self._search_changed)
-        # Tabs only once there is something to search for (at once, not
-        # after the typing delay).
-        entry.connect("changed", lambda e: self.search_tabs_row.set_visible(
-            bool(e.get_text().strip())))
+        # Tabs only with results to switch between (_show_results); an
+        # emptied field hides them at once, not after the typing delay.
+        entry.connect("changed", lambda e: e.get_text().strip()
+                      or self.search_tabs_row.hide())
         entry.connect("activate", lambda *_: self._search_now())
         box.pack_start(entry, False, False, 0)
         self.search_entry = entry
@@ -1437,8 +1437,12 @@ class Popup(Gtk.Window):
             old.destroy()
         res = self.search_results
         items = res[self.search_kind] if res else []
+        found = bool(res) and any(res[k] for k, _ in self.KINDS)
+        self.search_tabs_row.set_visible(bool(self.search_query) and found)
         if self.search_error:
             self._search_message(self.search_error)
+        elif res is not None and not found:
+            self._search_message("Nothing found.")
         elif res is not None and not items:
             name = dict(self.KINDS)[self.search_kind].lower()
             self._search_message(f"No {name} found.")
