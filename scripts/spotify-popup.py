@@ -15,7 +15,10 @@ Queue setup (once):
   1. https://developer.spotify.com/dashboard -> Create app, Web API,
      redirect URI  http://127.0.0.1:8898/callback
   2. echo <client id> > ~/.config/spotify-popup/client_id
-  3. spotify-popup.py --login   (authorises in the browser)
+  3. waybar-spotify login   (or spotify-popup.py --login; opens the browser)
+
+Panel position and size: ~/.config/spotify-popup/config.ini, see DEFAULTS
+below and the README.
 """
 
 import base64
@@ -888,8 +891,9 @@ class Popup(Gtk.Window):
     def _queue_widget(self, items):
         if items is None:
             if not client_id() or not TOKEN_FILE.exists():
-                return self._message("Queue needs the Spotify Web API: see the top "
-                                     "of spotify-popup.py to set it up.")
+                return self._message("Queue needs the Spotify Web API: see "
+                                     "\"Queue setup\" in the README, then run "
+                                     "waybar-spotify login.")
             return self._message("Couldn't load the queue.")
         if not items:
             return self._message("Queue is empty.")
