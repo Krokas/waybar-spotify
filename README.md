@@ -42,6 +42,8 @@ your choosing.
 
 ## Search and Next up
 
+![The panel with the search open: "Ram" typed in the search field, the Songs tab of results below it, and Next up underneath](screenshots/2026-12-11_20-18.png)
+
 **Search.** The magnifier at the left of the transport buttons opens the
 search under them; it slides shut again with the magnifier or Escape.
 
