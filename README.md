@@ -175,3 +175,9 @@ Constants at the top of the files:
   the app's redirect URI doesn't match).
 - **Nerd Font glyphs show as boxes**: the font isn't installed, or the
   `font-family` names a font without the icons.
+
+## License
+
+[MIT](LICENSE): use, copy, modify and distribute it for any purpose, including
+commercially. The software comes without any warranty, and the author is not
+liable for any damage arising from its use.
