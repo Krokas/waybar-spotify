@@ -668,13 +668,16 @@ def available_height():
 
 
 class Popup(Gtk.Window):
-    def __init__(self, player, on_close, queue_cache):
+    def __init__(self, player, on_close, queue_cache, search_state):
         super().__init__()
         self.player = player
         self.on_close = on_close
         # Owned by the daemon, so it outlives the panel:
         # {"track": mpris trackid, "items": [...]}
         self.queue_cache = queue_cache
+        # Also the daemon's: the query, its results and the tab, kept until
+        # the query is cleared (closing the section or the panel keeps them).
+        self.search_state = search_state
         self.alive = True
         self.track_id = None
         self.art_url = None
@@ -894,6 +897,7 @@ class Popup(Gtk.Window):
                 height -= cut
         self.results_scroll.set_max_content_height(self.results_max_h)
         self.set_size_request(-1, height)
+        self._restore_search()
         panel.connect("size-allocate", self._update_input_region)
 
     # ---- state -----------------------------------------------------------
@@ -1366,6 +1370,22 @@ class Popup(Gtk.Window):
         self.search_hint.set_text("")
         return h + self.search_box.get_spacing() + self.results_max_h
 
+    def _restore_search(self):
+        """Bring back the last query and its results, if not cleared since."""
+        state = self.search_state
+        if not state.get("query"):
+            return
+        self.search_kind = state.get("kind", "track")
+        res = state.get("results")
+        # With results, the entry's change finds nothing new to search for;
+        # without (closed while loading), it searches again.
+        self.search_query = state["query"] if res else ""
+        self.search_results = res
+        self.search_entry.set_text(state["query"])
+        if res:
+            self._show_results()
+            self._fetch_thumbs(res, self.search_gen)
+
     def toggle_search(self):
         self.search_open = not self.search_open
         ctx = self.search_btn.get_style_context()
@@ -1400,6 +1420,10 @@ class Popup(Gtk.Window):
         self.search_query = query
         self.search_results = None
         self.search_error = None
+        if query:
+            self.search_state.update(query=query, results=None, kind=self.search_kind)
+        else:
+            self.search_state.clear()  # cleared by the user: forget it
         if not query:
             self.search_spinner.stop()
             self.search_spinner.hide()
@@ -1414,6 +1438,8 @@ class Popup(Gtk.Window):
             self.search_spinner.stop()
             self.search_spinner.hide()
             self.search_results, self.search_error = res, err
+            if res:
+                self.search_state["results"] = res
             self._show_results()
             if res:
                 self._fetch_thumbs(res, gen)
@@ -1422,6 +1448,8 @@ class Popup(Gtk.Window):
 
     def _set_search_kind(self, kind):
         self.search_kind = kind
+        if self.search_state:
+            self.search_state["kind"] = kind
         self._show_results()
         self.search_entry.grab_focus_without_selecting()
 
@@ -1741,6 +1769,7 @@ class Daemon:
         self.hover_mode = hover
         self.popup = None
         self.queue_cache = {}
+        self.search_state = {}
         self.measure = PillMeasure() if hover else None
         self.state_mtime = None
         self.status = "closed"
@@ -1785,7 +1814,7 @@ class Daemon:
         self.pinned = pinned
         self.popup_rect = None
         load_settings()  # edits to the config apply from the next opening
-        self.popup = Popup(player, self._closed, self.queue_cache)
+        self.popup = Popup(player, self._closed, self.queue_cache, self.search_state)
         self.popup.show_all()
         if pinned:
             self.popup.present()  # ask for keyboard focus, so Escape works
