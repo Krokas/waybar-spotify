@@ -14,7 +14,11 @@ The panel shows:
   (needs the Spotify Web API, see [Queue setup](#queue-setup-optional)).
 
 The Spotify desktop app itself lives on a Hyprland *scratchpad* (special
-workspace): a right click on the pill, or `SUPER + D`, shows and hides it.
+workspace): a right click on the pill shows and hides it.
+
+The module sets **no keyboard shortcuts**. Every action is a
+[`waybar-spotify` command](#commands-and-key-bindings) you can bind to keys of
+your choosing.
 
 ## Where it is used
 
@@ -48,12 +52,38 @@ Connect speaker) is not shown.
 |---|---|
 | `scripts/spotify-status.sh` | Waybar `custom/spotify` module. Follows `playerctl -F` and prints one JSON line per change (text, class `playing` / `paused` / `closed`). Starts `spotify-popup.py` in the background and stops it when Waybar exits. After each update it sends Waybar `SIGRTMIN+5` so the buttons refresh. |
 | `scripts/spotify-button.sh` | The three transport buttons (`prev`, `playpause`, `next`). Print nothing when no player exists, which hides them. |
-| `scripts/spotify-popup.py` | Background process (GTK 3, layer-shell). Polls the pointer through Hyprland's IPC socket ten times a second (about 0.4 % CPU); resting 250 ms on the pill opens the panel, leaving pill and panel for 500 ms closes it. Measures the pill with an offscreen copy styled by Waybar's own `style.css`, so the hover area matches whatever text is shown. Does not open over fullscreen windows. `SIGUSR1` opens the panel; Escape closes it. |
-| `scripts/spotify-popup.sh` | Left click on the pill: opens the panel (`SIGUSR1`), or launches Spotify if it isn't running. |
-| `scripts/spotify-toggle.sh` | Shows / hides the Spotify window on `special:spotify`, launching it first if needed; pulls it back if it was dragged to a normal workspace. `spotify-toggle.sh show` only ever reveals it. |
+| `scripts/spotify-popup.py` | Background process (GTK 3, layer-shell). Polls the pointer through Hyprland's IPC socket ten times a second (about 0.4 % CPU); resting 250 ms on the pill opens the panel, leaving pill and panel for 500 ms closes it. Measures the pill with an offscreen copy styled by Waybar's own `style.css`, so the hover area matches whatever text is shown. Does not open over fullscreen windows. `SIGUSR1` opens the panel; `SIGUSR2` opens it pinned or closes it; Escape closes it. |
+| `scripts/waybar-spotify` | The command-line entry point: every action of the module (see [Commands](#commands-and-key-bindings)). The Waybar mouse actions call it too. |
+| `scripts/spotify-toggle.sh` | Shows / hides the Spotify window on `special:spotify`, launching it first if needed; pulls it back if it was dragged to a normal workspace. Takes `toggle`, `show` or `hide`. |
 
-Mouse on the pill: hover or left click = panel, right click = Spotify window,
+Default mouse actions on the pill (set in the Waybar config, change them
+freely): hover or left click = panel, right click = Spotify window,
 middle click = restart the song, scroll = next / previous.
+
+## Commands and key bindings
+
+`install.sh` links `waybar-spotify` into `~/.local/bin`:
+
+| Command | Does |
+|---|---|
+| `waybar-spotify panel` | Opens the panel, as a click on the pill does; it closes once the pointer leaves it. Launches Spotify instead if it isn't running. |
+| `waybar-spotify panel-toggle` | Opens the panel *pinned*: it stays open without the pointer until you run the command again, press Escape, or move the pointer onto it and away. Closes it if it is open. Meant for a key binding. |
+| `waybar-spotify app` | Shows / hides the Spotify window, launching Spotify if needed. |
+| `waybar-spotify app-show`, `app-hide` | Only shows / only hides it. |
+| `waybar-spotify play-pause`, `next`, `previous` | Playback. |
+| `waybar-spotify restart` | Back to the start of the song. |
+| `waybar-spotify login` | One-time Spotify Web API login for the queue. |
+| `waybar-spotify help` | Lists the commands. |
+
+Bind them in Hyprland's Lua config with keys of your choosing, for example:
+
+```lua
+local spotify = os.getenv("HOME") .. "/.local/bin/waybar-spotify"
+hl.bind("<mods> + <key>", hl.dsp.exec_cmd(spotify .. " app"))
+hl.bind("<mods> + <key>", hl.dsp.exec_cmd(spotify .. " panel-toggle"))
+```
+
+Any other launcher, hotkey daemon or terminal can run them the same way.
 
 Runtime files:
 
@@ -113,10 +143,12 @@ falls back to Catppuccin Mocha.
 git clone <this repo> ~/code/waybar-spotify
 cd ~/code/waybar-spotify
 ./install.sh            # symlinks scripts/* into ~/.config/waybar/scripts
+                        # and waybar-spotify into ~/.local/bin
 ```
 
-`install.sh` takes another Waybar config directory as an argument, and skips
-existing files that are not symlinks.
+`install.sh` takes another Waybar config directory as an argument, puts the
+command elsewhere with `BIN_DIR=...`, and skips existing files that are not
+symlinks.
 
 Then merge the snippets by hand:
 
@@ -124,7 +156,8 @@ Then merge the snippets by hand:
 2. [examples/style.css](examples/style.css) into your Waybar `style.css`, and
    [examples/colors.css](examples/colors.css) next to it if you have no colours yet.
 3. [examples/hyprland.lua](examples/hyprland.lua) into your Hyprland config
-   (window rule for the scratchpad, `SUPER + D` binding).
+   (window rule for the scratchpad), plus any
+   [key bindings](#commands-and-key-bindings) you want.
 4. Restart Waybar (`pkill waybar; waybar &`). The popup starts with it.
 
 If Waybar's config is not in `~/.config/waybar`, set `WAYBAR_CONFIG_DIR` for
@@ -145,7 +178,7 @@ MPRIS has no queue, so *Next up* reads it from the Spotify Web API:
 3. Log in once; the browser opens to authorise read access to your playback
    state (`user-read-playback-state`, `user-read-currently-playing`):
    ```sh
-   ~/.config/waybar/scripts/spotify-popup.py --login
+   waybar-spotify login
    ```
 
 The token refreshes itself afterwards. Until this is done the panel works

@@ -7,7 +7,9 @@ if the Spotify Web API is set up, the next few songs in the queue.
 Runs in the background for as long as waybar does (spotify-status.sh starts
 it). Polls the pointer through Hyprland's socket: resting on the spotify pill
 opens the panel, leaving both pill and panel closes it. SIGUSR1 (a click on
-the module, via spotify-popup.sh) opens it too; Escape closes it.
+the module, via `waybar-spotify panel`) opens it too; Escape closes it.
+SIGUSR2 (`waybar-spotify panel-toggle`, for key bindings) opens it pinned,
+so it stays without the pointer, or closes it if it is open.
 
 Queue setup (once):
   1. https://developer.spotify.com/dashboard -> Create app, Web API,
@@ -1077,9 +1079,18 @@ class Daemon:
         self.bar_age = 0
         self.hover = 0
         self.away = 0
+        # Opened from the keyboard: stays open until the pointer has been on
+        # it and left, or it is toggled / Escaped away.
+        self.pinned = False
         GLib.timeout_add(POLL_MS, self.poll)
 
-    def show(self):
+    def toggle(self):
+        if self.popup:
+            self.popup.destroy()
+        else:
+            self.show(pinned=True)
+
+    def show(self, pinned=False):
         if self.popup:
             return
         try:
@@ -1087,11 +1098,15 @@ class Daemon:
         except GLib.Error:
             return
         self.away = 0
+        self.pinned = pinned
         self.popup = Popup(player, self._closed, self.queue_cache)
         self.popup.show_all()
+        if pinned:
+            self.popup.present()  # ask for keyboard focus, so Escape works
 
     def _closed(self):
         self.popup = None
+        self.pinned = False
         self.hover = 0
 
     def read_state(self):
@@ -1157,7 +1172,8 @@ class Daemon:
         in_panel = px <= cx < px + pw and top <= cy < bottom
         if on_pill or in_panel:
             self.away = 0
-        else:
+            self.pinned = False  # touched: from now on it closes on leave
+        elif not self.pinned:
             self.away += 1
             if self.away * POLL_MS >= LEAVE_CLOSE_MS:
                 self.popup.destroy()
@@ -1176,10 +1192,14 @@ def main():
     daemon = Daemon()
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1,
                          lambda: daemon.show() or True)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2,
+                         lambda: daemon.toggle() or True)
     for sig in (signal.SIGTERM, signal.SIGINT):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: Gtk.main_quit() or False)
     if "--show" in sys.argv:
         GLib.idle_add(daemon.show)
+    elif "--toggle" in sys.argv:
+        GLib.idle_add(daemon.toggle)
     try:
         Gtk.main()
     finally:

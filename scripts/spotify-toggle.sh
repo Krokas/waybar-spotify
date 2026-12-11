@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Show/hide Spotify on Hyprland's special:spotify workspace, launching it first
 # if it isn't running yet. Bound to a right click on the waybar module.
-# With "show" it never hides it, only reveals it.
+# Usage: spotify-toggle.sh [toggle|show|hide]   (default toggle)
+#   show: only ever reveal it; hide: only ever hide it.
 
 WS=spotify
 CLASS=Spotify
@@ -17,7 +18,20 @@ special_visible() {
 
 show() { special_visible || hyprctl dispatch "hl.dsp.workspace.toggle_special(\"$WS\")"; }
 
+case ${1:-toggle} in
+  toggle|show|hide) ;;
+  *) echo "usage: ${0##*/} [toggle|show|hide]" >&2; exit 2 ;;
+esac
+
+hide() { ! special_visible || hyprctl dispatch "hl.dsp.workspace.toggle_special(\"$WS\")"; }
+
 win=$(client)
+
+if [[ $1 == hide ]]; then
+  # Nothing to hide unless it runs on its scratchpad and that is showing.
+  [[ $win != null && $(jq -r '.workspace.name' <<<"$win") == "special:$WS" ]] && hide
+  exit 0
+fi
 
 if [[ $win == null ]]; then
   # A windowrule parks it on special:spotify silently, so just wait for it.
