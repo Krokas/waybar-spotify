@@ -1300,6 +1300,10 @@ class Popup(Gtk.Window):
         entry.set_name("search-entry")
         entry.set_placeholder_text("Search songs, albums or artists")
         entry.connect("search-changed", self._search_changed)
+        # Tabs only once there is something to search for (at once, not
+        # after the typing delay).
+        entry.connect("changed", lambda e: self.search_tabs_row.set_visible(
+            bool(e.get_text().strip())))
         entry.connect("activate", lambda *_: self._search_now())
         box.pack_start(entry, False, False, 0)
         self.search_entry = entry
@@ -1317,6 +1321,7 @@ class Popup(Gtk.Window):
             self.search_tabs[kind] = b
         self.search_tabs["track"].get_style_context().add_class("active")
         box.pack_start(tabs, False, False, 0)
+        self.search_tabs_row = tabs
 
         self.search_hint = self._label("hint", ellipsize=False)
         self.search_hint.set_line_wrap(True)
@@ -1331,7 +1336,7 @@ class Popup(Gtk.Window):
         self.results_scroll = scroll
 
         box.show_all()
-        for w in (self.search_spinner, self.search_hint, scroll):
+        for w in (tabs, self.search_spinner, self.search_hint, scroll):
             w.set_no_show_all(True)
             w.hide()
 
@@ -1352,7 +1357,9 @@ class Popup(Gtk.Window):
         # window doesn't measure as its content height.
         self.search_hint.set_text("x\nx")
         self.search_hint.show()
+        self.search_tabs_row.show()
         h = self.search_box.get_preferred_height_for_width(inner_w)[1]
+        self.search_tabs_row.hide()
         self.search_hint.hide()
         self.search_hint.set_text("")
         return h + self.search_box.get_spacing() + self.results_max_h
