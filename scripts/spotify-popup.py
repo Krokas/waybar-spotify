@@ -1213,7 +1213,8 @@ class Daemon:
             self.popup.present()  # ask for keyboard focus, so Escape works
 
     def _in_panel(self, cx, cy):
-        """Pointer on the panel, wherever the config placed it. Its window
+        """Pointer on the panel, wherever the config placed it (None while
+        Hyprland doesn't list it yet). Its window
         (a layer surface; Hyprland knows where) is taller than the panel,
         which sits against the anchored edge (see Popup)."""
         if self.popup_rect is None:
@@ -1223,7 +1224,7 @@ class Daemon:
                         if l["namespace"] == "spotify-popup":
                             self.popup_rect = (l["x"], l["y"], l["w"], l["h"])
             if self.popup_rect is None:
-                return True  # not mapped yet: don't close it meanwhile
+                return None  # not mapped yet: no verdict
         x, y, w, h = self.popup_rect
         alloc = self.popup.panel.get_allocation()
         top = y + h - alloc.height if self.popup.at_bottom else y
@@ -1292,6 +1293,8 @@ class Daemon:
         # Panel open: the pill and the panel both count (crossing the gap
         # between them is covered by LEAVE_CLOSE_MS).
         in_panel = self._in_panel(cx, cy)
+        if in_panel is None:
+            return  # just opening: neither touched (unpins) nor left (closes)
         if on_pill or in_panel:
             self.away = 0
             self.pinned = False  # touched: from now on it closes on leave
