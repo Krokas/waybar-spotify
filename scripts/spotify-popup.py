@@ -1,0 +1,1194 @@
+#!/usr/bin/env python3
+"""Drop-down Spotify panel under the waybar spotify module.
+
+Shows the current track with its cover, a seek bar, transport buttons and,
+if the Spotify Web API is set up, the next few songs in the queue.
+
+Runs in the background for as long as waybar does (spotify-status.sh starts
+it). Polls the pointer through Hyprland's socket: resting on the spotify pill
+opens the panel, leaving both pill and panel closes it. SIGUSR1 (a click on
+the module, via spotify-popup.sh) opens it too; Escape closes it.
+
+Queue setup (once):
+  1. https://developer.spotify.com/dashboard -> Create app, Web API,
+     redirect URI  http://127.0.0.1:8898/callback
+  2. echo <client id> > ~/.config/spotify-popup/client_id
+  3. spotify-popup.py --login   (authorises in the browser)
+"""
+
+import base64
+import cairo
+import hashlib
+import json
+import os
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+PLAYER = "spotify"
+QUEUE_LEN = 5
+COVER = 112
+THUMB = 36
+LEAVE_CLOSE_MS = 500
+SPINNER_H = 44       # space the queue takes while loading
+EXPAND_MS = 260      # blank space growing/shrinking to fit the list
+FADE_IN_MS = 220
+FADE_OUT_MS = 140
+QUEUE_RETRIES = 6       # API still on the previous song: ask again...
+QUEUE_RETRY_MS = 700    # ...this often
+
+HOME = Path.home()
+# Waybar's config dir: colors.css and style.css are read from here.
+WAYBAR = Path(os.environ.get("WAYBAR_CONFIG_DIR", HOME / ".config/waybar"))
+# The other scripts of this module sit next to this one.
+SCRIPTS = Path(__file__).resolve().parent
+CONF_DIR = HOME / ".config/spotify-popup"
+STATE_DIR = HOME / ".local/state/spotify-popup"
+CACHE_DIR = HOME / ".cache/spotify-popup"
+TOKEN_FILE = STATE_DIR / "token.json"
+PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "spotify-popup.pid"
+
+REDIRECT = "http://127.0.0.1:8898/callback"
+SCOPES = "user-read-playback-state user-read-currently-playing"
+
+
+# --------------------------------------------------------------------------
+# Spotify Web API (only for the queue; MPRIS has no queue)
+# --------------------------------------------------------------------------
+
+def client_id():
+    try:
+        return (CONF_DIR / "client_id").read_text().split()[0]
+    except (OSError, IndexError):
+        return None
+
+
+def _post_token(data):
+    req = urllib.request.Request(
+        "https://accounts.spotify.com/api/token",
+        data=urllib.parse.urlencode(data).encode(),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        tok = json.load(r)
+    old = {}
+    if TOKEN_FILE.exists():
+        old = json.loads(TOKEN_FILE.read_text())
+    tok.setdefault("refresh_token", old.get("refresh_token"))
+    tok["expires_at"] = time.time() + tok.get("expires_in", 3600) - 60
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    TOKEN_FILE.write_text(json.dumps(tok))
+    TOKEN_FILE.chmod(0o600)
+    return tok
+
+
+def login():
+    cid = client_id()
+    if not cid:
+        sys.exit(f"Put your Spotify app's client ID in {CONF_DIR}/client_id first.")
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(16)
+    url = "https://accounts.spotify.com/authorize?" + urllib.parse.urlencode({
+        "client_id": cid, "response_type": "code", "redirect_uri": REDIRECT,
+        "code_challenge_method": "S256", "code_challenge": challenge,
+        "scope": SCOPES, "state": state,
+    })
+    result = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            ok = q.get("state", [None])[0] == state and "code" in q
+            if ok:
+                result["code"] = q["code"][0]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(("Done, you can close this tab." if ok
+                              else "Authorisation failed.").encode())
+
+        def log_message(self, *a):
+            pass
+
+    port = urllib.parse.urlparse(REDIRECT).port
+    srv = HTTPServer(("127.0.0.1", port), Handler)
+    print("Opening the browser to authorise…\n" + url)
+    webbrowser.open(url)
+    while "code" not in result:
+        srv.handle_request()
+    _post_token({
+        "grant_type": "authorization_code", "code": result["code"],
+        "redirect_uri": REDIRECT, "client_id": cid, "code_verifier": verifier,
+    })
+    print(f"Logged in; token saved to {TOKEN_FILE}")
+
+
+def access_token():
+    cid = client_id()
+    if not cid or not TOKEN_FILE.exists():
+        return None
+    tok = json.loads(TOKEN_FILE.read_text())
+    if time.time() < tok.get("expires_at", 0):
+        return tok["access_token"]
+    if not tok.get("refresh_token"):
+        return None
+    return _post_token({"grant_type": "refresh_token",
+                        "refresh_token": tok["refresh_token"],
+                        "client_id": cid})["access_token"]
+
+
+def track_key(uri_or_path):
+    """Bare id from a Spotify URI (spotify:track:ID) or MPRIS trackid
+    (/com/spotify/track/ID), so the two can be compared."""
+    return (uri_or_path or "").replace(":", "/").rsplit("/", 1)[-1]
+
+
+def fetch_queue():
+    """{"current": id of the song Spotify's API says is playing,
+    "items": [dicts: title, artist, duration, thumb]}, or None if not set up."""
+    token = access_token()
+    if not token:
+        return None
+    req = urllib.request.Request("https://api.spotify.com/v1/me/player/queue",
+                                 headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.load(r) if r.status == 200 else {}
+    out = []
+    for item in (data.get("queue") or [])[:QUEUE_LEN]:
+        artists = item_artists(item)
+        if item.get("type") == "episode":
+            images = item.get("images") or []
+        else:
+            images = (item.get("album") or {}).get("images") or []
+        out.append({
+            "title": item.get("name", ""),
+            "artist": ", ".join(n for n, _ in artists),
+            "artists": artists,
+            "album_uri": item_album_uri(item),
+            "duration": item.get("duration_ms", 0) // 1000,
+            "thumb": images[-1]["url"] if images else None,
+        })
+    playing = data.get("currently_playing") or {}
+    return {"current": track_key(playing.get("uri")), "items": out,
+            "artists": item_artists(playing),
+            "album_uri": item_album_uri(playing)}
+
+
+def item_album_uri(item):
+    """The track's album; for a podcast episode, its show."""
+    if item.get("type") == "episode":
+        return (item.get("show") or {}).get("uri")
+    return (item.get("album") or {}).get("uri")
+
+
+def item_artists(item):
+    """[(name, spotify uri)] for a track; a podcast episode gets its show."""
+    if item.get("type") == "episode":
+        show = item.get("show") or {}
+        return [(show.get("name", ""), show.get("uri"))]
+    return [(a.get("name", ""), a.get("uri")) for a in item.get("artists") or []]
+
+
+def search_uri(name):
+    return "spotify:search:" + urllib.parse.quote(name)
+
+
+def artist_markup(artists):
+    """Each artist a link; clicking opens it in Spotify (see Popup._open_uri)."""
+    return ", ".join(
+        f'<a href="{GLib.markup_escape_text(uri or search_uri(name))}">'
+        f'<span underline="none">{GLib.markup_escape_text(name)}</span></a>'
+        for name, uri in artists if name)
+
+
+def cached_image(url):
+    if not url:
+        return None
+    if url.startswith("file://"):
+        return urllib.parse.unquote(url[7:])
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    path = CACHE_DIR / hashlib.sha1(url.encode()).hexdigest()
+    if not path.exists():
+        tmp = path.with_suffix(".part")
+        with urllib.request.urlopen(url, timeout=10) as r:
+            tmp.write_bytes(r.read())
+        tmp.rename(path)
+    return str(path)
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "--login":
+    login()
+    sys.exit(0)
+
+
+# --------------------------------------------------------------------------
+# The popup
+# --------------------------------------------------------------------------
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("GtkLayerShell", "0.1")
+gi.require_version("Playerctl", "2.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell, Pango, Playerctl  # noqa: E402
+
+CSS = b"""
+* { font-family: "CaskaydiaCove Nerd Font Propo"; font-size: 13px; }
+window { background: transparent; }
+#panel {
+  background-color: alpha(@base, 0.95);
+  border: 1px solid alpha(@accent, 0.45);
+  border-radius: 10px;
+  padding: 14px;
+  color: @text;
+}
+#title  { font-size: 15px; font-weight: bold; color: @text; }
+#artist { color: @accent; }
+/* Artist names are links (underline is turned off in artist_markup) */
+label link, label link:visited { color: @accent; }
+label link:hover { color: @text; }
+.q-artist link, .q-artist link:visited { color: @subtext; }
+.q-artist link:hover { color: @accent; }
+#album  { color: @subtext; font-style: italic; }
+.time   { color: @overlay0; font-size: 11px; }
+#controls button {
+  background: transparent; border: none; box-shadow: none;
+  color: @accent; font-size: 18px; padding: 2px 12px; border-radius: 8px;
+}
+#controls button:hover { background: alpha(@accent, 0.15); color: @text; }
+#controls button label { font-size: 18px; }
+#controls #playpause label { font-size: 22px; }
+#open-app {
+  background: transparent; border: none; box-shadow: none;
+  color: @overlay0; font-size: 26px; padding: 4px 8px; border-radius: 8px;
+}
+#open-app label { font-size: 30px; }
+#open-app:hover { color: @accent; }
+#progress { margin-top: 6px; }
+#progress scale { padding: 0; margin: 0; min-height: 10px; }
+#progress .time { margin-top: -2px; }
+scale trough { min-height: 4px; border-radius: 2px; background: @surface0; border: none; }
+scale highlight { background: @accent; border-radius: 2px; border: none; }
+scale slider { min-width: 10px; min-height: 10px; margin: -4px; border-radius: 5px;
+               background: @accent; border: none; box-shadow: none; }
+#heading { color: @subtext; font-size: 13px; font-weight: bold; }
+#heading.hover { color: @accent; }
+#heading-row { margin-top: 6px; }
+#heading-row spinner { color: @accent; }
+#sep { background: alpha(@accent, 0.2); min-height: 1px; margin: 4px 0; }
+.q-title  { color: @text; }
+.q-artist { color: @subtext; font-size: 11px; }
+.q-num    { color: @overlay0; font-size: 11px; min-width: 14px; }
+.q-row { border-radius: 6px; padding: 0 8px 0 0; }
+.q-row.hover { background-color: alpha(@accent, 0.08); }
+.q-play {
+  background: transparent; border: none; box-shadow: none; outline: none;
+  padding: 0 2px; min-height: 0; min-width: 0; color: @accent;
+}
+.q-play label { font-size: 13px; }
+.q-play:hover { color: @text; }
+#hint { color: @overlay0; font-size: 11px; }
+#queue, #queue viewport { background: transparent; border: none; box-shadow: none; }
+#queue spinner { color: @accent; }
+"""
+
+FALLBACK_COLORS = b"""
+@define-color accent #b4befe; @define-color base #1e1e2e; @define-color surface0 #313244;
+@define-color overlay0 #6c7086; @define-color text #cdd6f4; @define-color subtext #a6adc8;
+"""
+
+
+def fmt_time(sec):
+    sec = max(0, int(sec))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def rounded_pixbuf_area(size, radius):
+    """A DrawingArea that paints a pixbuf with rounded corners."""
+    area = Gtk.DrawingArea()
+    area.set_size_request(size, size)
+    area.pixbuf = None
+
+    def draw(widget, cr):
+        r = radius
+        cr.new_sub_path()
+        cr.arc(size - r, r, r, -1.5708, 0)
+        cr.arc(size - r, size - r, r, 0, 1.5708)
+        cr.arc(r, size - r, r, 1.5708, 3.1416)
+        cr.arc(r, r, r, 3.1416, 4.7124)
+        cr.close_path()
+        cr.clip()
+        if widget.pixbuf:
+            Gdk.cairo_set_source_pixbuf(cr, widget.pixbuf, 0, 0)
+        else:
+            cr.set_source_rgba(0.19, 0.2, 0.27, 1)
+        cr.paint()
+        if getattr(widget, "hover", False):
+            cr.set_source_rgba(1, 1, 1, 0.12)  # clickable: light up a little
+            cr.paint()
+
+    area.connect("draw", draw)
+    return area
+
+
+def clickable(widget, on_click):
+    """Wrap widget in an EventBox: hand cursor, widget.hover while the
+    pointer is over it (drawn by rounded_pixbuf_area), on_click on release."""
+    box = Gtk.EventBox()
+    box.add(widget)
+
+    def hover(_b, ev, inside):
+        if not inside and ev.detail == Gdk.NotifyType.INFERIOR:
+            return
+        widget.hover = inside
+        widget.queue_draw()
+
+    box.connect("enter-notify-event", hover, True)
+    box.connect("leave-notify-event", hover, False)
+    box.connect("button-release-event",
+                lambda _b, ev: ev.button == 1 and on_click())
+    box.connect("realize", lambda b: b.get_window().set_cursor(
+        Gdk.Cursor.new_from_name(b.get_display(), "pointer")))
+    return box
+
+
+def load_scaled(path, size):
+    pb = GdkPixbuf.Pixbuf.new_from_file(path)
+    w, h = pb.get_width(), pb.get_height()
+    s = size / min(w, h)
+    pb = pb.scale_simple(max(size, round(w * s)), max(size, round(h * s)),
+                         GdkPixbuf.InterpType.BILINEAR)
+    return pb.new_subpixbuf((pb.get_width() - size) // 2,
+                            (pb.get_height() - size) // 2, size, size)
+
+
+def ease_out(t):
+    return 1 - (1 - t) ** 3
+
+
+def with_thumbs(items):
+    """Download the queue's covers too, so the list appears complete."""
+    for it in items or []:
+        try:
+            it["thumb_path"] = cached_image(it["thumb"])
+        except Exception as e:
+            print(f"spotify-popup: {e}", file=sys.stderr)
+            it["thumb_path"] = None
+    return items
+
+
+def in_thread(fn, done):
+    """Run fn() off the main loop, then done(result_or_None) on it."""
+    def work():
+        try:
+            res = fn()
+        except Exception as e:  # network, API, image decode...
+            print(f"spotify-popup: {e}", file=sys.stderr)
+            res = None
+        GLib.idle_add(done, res)
+    threading.Thread(target=work, daemon=True).start()
+
+
+class Popup(Gtk.Window):
+    def __init__(self, player, on_close, queue_cache):
+        super().__init__()
+        self.player = player
+        self.on_close = on_close
+        # Owned by the daemon, so it outlives the panel:
+        # {"track": mpris trackid, "items": [...]}
+        self.queue_cache = queue_cache
+        self.alive = True
+        self.track_id = None
+        self.art_url = None
+        self.length = 0
+        self.seeking = False
+        self.queue_gen = 0
+        self.queue_timer = None
+        self.skip_left = 0
+        self.skip_timer = None
+
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_namespace(self, "spotify-popup")
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.TOP)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, True)
+        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, 6)
+        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, 7)
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.ON_DEMAND)
+
+        self.set_app_paintable(True)
+        visual = self.get_screen().get_rgba_visual()
+        if visual:
+            self.set_visual(visual)
+
+        self._build()
+
+        self.connect("key-press-event", self._on_key)
+        self.connect("destroy", self._on_destroy)
+
+        self.handlers = [
+            player.connect("metadata", lambda *_: self.refresh()),
+            player.connect("playback-status", lambda *_: self.refresh_status()),
+            player.connect("exit", lambda *_: self.destroy()),
+        ]
+
+        self.refresh()
+        GLib.timeout_add(500, self.tick)
+
+    def _on_destroy(self, *_):
+        self.alive = False
+        for h in self.handlers:
+            self.player.disconnect(h)
+        self.on_close()
+
+    # ---- setup -----------------------------------------------------------
+
+    def _label(self, name=None, cls=None, xalign=0, ellipsize=True, width=None):
+        lbl = Gtk.Label(xalign=xalign)
+        if name:
+            lbl.set_name(name)
+        if cls:
+            lbl.get_style_context().add_class(cls)
+        if ellipsize:
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        if width:
+            lbl.set_max_width_chars(width)
+        return lbl
+
+    def _build(self):
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        panel.set_name("panel")
+        panel.set_size_request(380, -1)
+        # Top-aligned, so the window can be taller than the panel while the
+        # queue animates (the rest is transparent).
+        panel.set_valign(Gtk.Align.START)
+        self.panel = panel
+        self.add(panel)
+
+        # Cover + text
+        top = Gtk.Box(spacing=14)
+        panel.pack_start(top, False, False, 0)
+        self.cover = rounded_pixbuf_area(COVER, 8)
+        self.album_uri = None
+        top.pack_start(clickable(self.cover, lambda: self._open_uri(None, self.album_uri)),
+                       False, False, 0)
+
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        info.set_valign(Gtk.Align.CENTER)
+        top.pack_start(info, True, True, 0)
+
+        self.title = self._label("title", width=22)
+        info.pack_start(self.title, False, False, 0)
+
+        # Own column on the right, centred on the cover
+        open_btn = Gtk.Button(label="\U000f04c7")
+        open_btn.set_name("open-app")
+        open_btn.set_tooltip_text("Open Spotify")
+        open_btn.set_valign(Gtk.Align.CENTER)
+        open_btn.connect("clicked", self._open_app)
+        top.pack_end(open_btn, False, False, 0)
+
+        self.artist = self._label("artist", width=28)
+        self.artist.connect("activate-link", self._open_uri)
+        self.album = self._label("album", width=28)
+        info.pack_start(self.artist, False, False, 0)
+        info.pack_start(self.album, False, False, 0)
+
+        # Seek bar
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 1)
+        self.scale.set_draw_value(False)
+        self.scale.connect("button-press-event", self._seek_start)
+        self.scale.connect("button-release-event", self._seek_end)
+        # Bar and times in their own tight box, away from the panel's spacing
+        progress = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        progress.set_name("progress")
+        progress.pack_start(self.scale, False, False, 0)
+        panel.pack_start(progress, False, False, 0)
+
+        times = Gtk.Box()
+        self.pos_lbl = self._label(cls="time", ellipsize=False)
+        self.len_lbl = self._label(cls="time", ellipsize=False, xalign=1)
+        times.pack_start(self.pos_lbl, False, False, 0)
+        times.pack_end(self.len_lbl, False, False, 0)
+        progress.pack_start(times, False, False, 0)
+
+        # Transport
+        controls = Gtk.Box(spacing=6)
+        controls.set_name("controls")
+        controls.set_halign(Gtk.Align.CENTER)
+        for glyph, name, cb in (("\uf048", "prev", lambda *_: self.player.previous()),
+                                ("\uf04c", "playpause", lambda *_: self.player.play_pause()),
+                                ("\uf051", "next", lambda *_: self.player.next())):
+            b = Gtk.Button(label=glyph)
+            b.set_name(name)
+            b.set_relief(Gtk.ReliefStyle.NONE)
+            b.connect("clicked", cb)
+            controls.pack_start(b, False, False, 0)
+            if name == "playpause":
+                self.playpause = b
+        panel.pack_start(controls, False, False, 0)
+
+        # Queue
+        sep = Gtk.Box()
+        sep.set_name("sep")
+        panel.pack_start(sep, False, False, 0)
+        # Clicking the heading reloads the queue (it is otherwise cached
+        # until the track changes); a small spinner beside it while loading.
+        heading_row = Gtk.Box(spacing=8)
+        heading_row.set_name("heading-row")
+        heading = self._label("heading", ellipsize=False)
+        heading.set_text("NEXT UP")
+        click = Gtk.EventBox()
+        click.add(heading)
+        click.connect("button-release-event", lambda *_: self.refresh_queue())
+        click.connect("enter-notify-event",
+                      lambda *_: heading.get_style_context().add_class("hover"))
+        click.connect("leave-notify-event",
+                      lambda *_: heading.get_style_context().remove_class("hover"))
+        click.connect("realize", lambda w: w.get_window().set_cursor(
+            Gdk.Cursor.new_from_name(w.get_display(), "pointer")))
+        heading_row.pack_start(click, False, False, 0)
+        self.heading_spinner = Gtk.Spinner()
+        self.heading_spinner.set_size_request(12, 12)
+        self.heading_spinner.set_no_show_all(True)
+        heading_row.pack_start(self.heading_spinner, False, False, 0)
+        panel.pack_start(heading_row, False, False, 0)
+        # Fixed-height clip whose height is animated; content swaps inside.
+        self.queue_scroll = Gtk.ScrolledWindow()
+        self.queue_scroll.set_name("queue")
+        self.queue_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+        self.queue_scroll.set_shadow_type(Gtk.ShadowType.NONE)
+        panel.pack_start(self.queue_scroll, False, False, 0)
+        self.queue_h = 0
+        self.queue_content = None
+        self.anim_gen = 0
+        self._set_queue_height(SPINNER_H)
+        self._put_queue(self._spinner())
+
+        # The layer surface is never resized while open: Hyprland stretches
+        # the old frame during a resize, which squashes the panel. So the
+        # window is made tall enough for a full queue from the start; the
+        # unused part is transparent and takes no input.
+        inner_w = self.inner_w = 380 - 2 * 14 - 2
+        dummy = self._queue_list([{"title": "x", "artist": "x", "duration": 0}] * QUEUE_LEN)
+        dummy.show_all()
+        max_queue_h = dummy.get_preferred_height_for_width(inner_w)[1]
+        dummy.destroy()
+        panel.show_all()
+        self.set_size_request(-1, panel.get_preferred_height()[1]
+                              + max(0, max_queue_h - SPINNER_H) + 4)
+        panel.connect("size-allocate", self._update_input_region)
+
+    # ---- state -----------------------------------------------------------
+
+    def refresh(self):
+        md = self.player.props.metadata
+        get = lambda k: md.lookup_value(k, None).unpack() if md and md.lookup_value(k, None) else None  # noqa: E731
+        names = get("xesam:artist") or []
+        if not isinstance(names, list):
+            names = [str(names)]
+        self.title.set_text(get("xesam:title") or "Nothing playing")
+        self.album.set_text(get("xesam:album") or "")
+        self.length = (get("mpris:length") or 0) / 1e6
+        self.scale.set_range(0, max(1, self.length))
+        self.len_lbl.set_text(fmt_time(self.length))
+
+        art = get("mpris:artUrl")
+        if art != self.art_url:
+            self.art_url = art
+            in_thread(lambda: cached_image(art), self._set_cover(art))
+
+        self._on_track(get("mpris:trackid"))
+        # MPRIS has names only: link to a search until the Web API (queue
+        # fetch) gives the real artist pages for this track.
+        cached = self.queue_cache
+        if cached.get("track") == self.track_id and cached.get("artists"):
+            self._set_artists(cached["artists"])
+            self.album_uri = cached.get("album_uri")
+        else:
+            self._set_artists([(n, None) for n in names])
+            self.album_uri = None
+        if not self.album_uri:
+            # Only the album name from MPRIS: a search finds it meanwhile.
+            album = get("xesam:album") or ""
+            self.album_uri = search_uri(f"{album} {names[0] if names else ''}".strip())
+
+        self.refresh_status()
+        self.tick()
+
+    def _set_artists(self, artists):
+        self.artist.set_markup(artist_markup(artists))
+
+    def _open_uri(self, _label, uri):
+        """Open an artist (or show) page in Spotify and bring its window up."""
+        subprocess.Popen(["spotify", f"--uri={uri}"], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen([str(SCRIPTS / "spotify-toggle.sh"), "show"],
+                         start_new_session=True)
+        self.destroy()
+        return True  # handled: don't let GTK try to open the URI itself
+
+    def _on_track(self, tid):
+        # Spotify sends an empty track id mid-change: not a new track, and
+        # counting it would make play_from_queue skip one too many.
+        if not tid or tid == self.track_id:
+            return
+        first = self.track_id is None
+        self.track_id = tid
+        if not first:
+            self._skip_step()
+        # Debounced: skipping through several tracks loads the queue once.
+        if self.queue_timer:
+            GLib.source_remove(self.queue_timer)
+        self.queue_timer = GLib.timeout_add(0 if first else 900, self._queue_timer_fired)
+
+    def refresh_status(self):
+        playing = self.player.props.playback_status == Playerctl.PlaybackStatus.PLAYING
+        self.playpause.set_label("\uf04c" if playing else "\uf04b")
+
+    def tick(self):
+        if not self.alive:
+            return False
+        if not self.seeking:
+            try:
+                pos = self.player.get_position() / 1e6
+            except GLib.Error:
+                pos = 0
+            self.scale.set_value(pos)
+            self.pos_lbl.set_text(fmt_time(pos))
+        return True
+
+    def _set_cover(self, url):
+        def done(path):
+            if not self.alive or url != self.art_url:
+                return
+            try:
+                self.cover.pixbuf = load_scaled(path, COVER) if path else None
+            except GLib.Error:
+                self.cover.pixbuf = None
+            self.cover.queue_draw()
+        return done
+
+    # ---- queue -----------------------------------------------------------
+
+    def _update_input_region(self, panel, alloc):
+        rect = cairo.RectangleInt(alloc.x, alloc.y, alloc.width, alloc.height)
+        self.input_shape_combine_region(cairo.Region(rect))
+
+    def _spinner(self):
+        box = Gtk.Box()
+        box.is_spinner = True
+        sp = Gtk.Spinner()
+        sp.set_size_request(20, 20)
+        sp.set_halign(Gtk.Align.CENTER)
+        sp.set_valign(Gtk.Align.CENTER)
+        sp.start()
+        box.pack_start(sp, True, True, 0)
+        return box
+
+    def _set_queue_height(self, h):
+        h = max(0, round(h))
+        # Keep min <= max at every step or GTK complains.
+        if h >= self.queue_h:
+            self.queue_scroll.set_max_content_height(h)
+            self.queue_scroll.set_min_content_height(h)
+        else:
+            self.queue_scroll.set_min_content_height(h)
+            self.queue_scroll.set_max_content_height(h)
+        self.queue_h = h
+
+    def _put_queue(self, widget):
+        old = self.queue_scroll.get_child()
+        if old:
+            self.queue_scroll.remove(old)
+            old.destroy()
+        self.queue_scroll.add(widget)
+        viewport = self.queue_scroll.get_child()
+        if isinstance(viewport, Gtk.Viewport):
+            viewport.set_shadow_type(Gtk.ShadowType.NONE)
+        self.queue_content = widget
+        self.queue_scroll.show_all()
+
+    def _animate(self, widget, ms, step, gen, then=None):
+        """Drive step(eased 0..1) from the frame clock; stops if superseded."""
+        start = None
+
+        def tick(_w, clock):
+            nonlocal start
+            if not self.alive or gen != self.anim_gen:
+                return False
+            now = clock.get_frame_time() / 1000
+            if start is None:
+                start = now
+            t = min(1.0, (now - start) / ms)
+            step(ease_out(t))
+            if t >= 1:
+                if then:
+                    then()
+                return False
+            return True
+        widget.add_tick_callback(tick)
+
+    def _transition(self, widget):
+        """Old content out (spinner: at once; a list: fade), blank space
+        grows or shrinks to fit the new content, then it fades in."""
+        self.anim_gen += 1
+        gen = self.anim_gen
+        old = self.queue_content
+
+        def swap():
+            self._put_queue(widget)
+            widget.set_opacity(0)
+            width = self.queue_scroll.get_allocated_width()
+            target = widget.get_preferred_height_for_width(width)[1]
+            begin = self.queue_h
+
+            def fade_in():
+                self._animate(widget, FADE_IN_MS, widget.set_opacity, gen)
+
+            if target == begin:
+                fade_in()
+                return
+            self._animate(self.queue_scroll, EXPAND_MS,
+                          lambda t: self._set_queue_height(begin + (target - begin) * t),
+                          gen, then=fade_in)
+
+        if old is None or getattr(old, "is_spinner", False):
+            swap()
+        else:
+            self._animate(old, FADE_OUT_MS, lambda t: old.set_opacity(1 - t), gen, then=swap)
+
+    def _message(self, text):
+        lbl = self._label("hint", ellipsize=False)
+        lbl.set_line_wrap(True)
+        lbl.set_text(text)
+        return lbl
+
+    def _queue_widget(self, items):
+        if items is None:
+            if not client_id() or not TOKEN_FILE.exists():
+                return self._message("Queue needs the Spotify Web API: see the top "
+                                     "of spotify-popup.py to set it up.")
+            return self._message("Couldn't load the queue.")
+        if not items:
+            return self._message("Queue is empty.")
+        return self._queue_list(items)
+
+    def _show_at_once(self, widget):
+        """Cached queue: no spinner, no animation."""
+        self.anim_gen += 1
+        self._put_queue(widget)
+        self._set_queue_height(widget.get_preferred_height_for_width(self.inner_w)[1])
+
+    def _queue_timer_fired(self):
+        self.queue_timer = None
+        if self.skip_left:
+            return False  # still skipping; the last track change reloads it
+        return self._load_queue()
+
+    def refresh_queue(self):
+        if self.heading_spinner.get_visible():
+            return  # already reloading
+        self.queue_cache.clear()
+        self._load_queue()
+
+    def _load_queue(self, attempt=0):
+        if not self.alive:
+            return False
+        self.queue_gen += 1
+        gen = self.queue_gen
+        track = self.track_id
+        cache = self.queue_cache
+
+        # Same song as when it was last loaded: the queue hasn't moved on.
+        if track and cache.get("track") == track:
+            self.heading_spinner.stop()
+            self.heading_spinner.hide()
+            self._show_at_once(self._queue_widget(cache["items"]))
+            return False
+
+        # Reloading over a list that is already shown: keep it up and spin
+        # beside the heading; the main spinner is only for the first load.
+        if not getattr(self.queue_content, "is_spinner", False):
+            self.heading_spinner.show()
+            self.heading_spinner.start()
+
+        want = track_key(track)
+
+        def fetch():
+            res = fetch_queue()
+            if res is not None and res["current"] == want:
+                with_thumbs(res["items"])
+            return res
+
+        def done(res):
+            items = res["items"] if res else None
+            # Right after a track change (above all after skipping several),
+            # the Web API can still answer with the previous song's queue.
+            # It names the song it thinks is playing: retry until it agrees.
+            stale = res is not None and want and res["current"] != want
+            if stale and attempt < QUEUE_RETRIES and self.alive and gen == self.queue_gen:
+                GLib.timeout_add(QUEUE_RETRY_MS, lambda: self._load_queue(attempt + 1))
+                return
+            if stale:
+                with_thumbs(items)  # gave up waiting: show it, don't keep it
+            if gen == self.queue_gen and self.alive:
+                self.heading_spinner.stop()
+                self.heading_spinner.hide()
+            if items is not None and not stale:
+                # Kept even if the panel closed meanwhile; a new track id
+                # (song ended, skipped here or on another device) retires it.
+                cache["track"], cache["items"] = track, items
+                cache["artists"] = res.get("artists")
+                cache["album_uri"] = res.get("album_uri")
+                if self.alive and track == self.track_id and res.get("album_uri"):
+                    self.album_uri = res["album_uri"]
+                if self.alive and track == self.track_id and res.get("artists"):
+                    self._set_artists(res["artists"])
+            if not self.alive or gen != self.queue_gen:
+                return
+            self._transition(self._queue_widget(items))
+        in_thread(fetch, done)
+        return False
+
+    def _queue_list(self, items):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        for i, it in enumerate(items, 1):
+            row = Gtk.Box(spacing=10)
+            num = self._label(cls="q-num", ellipsize=False, xalign=1)
+            num.set_text(str(i))
+            row.pack_start(num, False, False, 0)
+
+            thumb = rounded_pixbuf_area(THUMB, 4)
+            self._set_thumb(thumb, it.get("thumb_path"))
+            album = it.get("album_uri") or search_uri(f'{it["title"]} {it["artist"]}')
+            row.pack_start(clickable(thumb, lambda u=album: self._open_uri(None, u)),
+                           False, False, 0)
+
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            text.set_valign(Gtk.Align.CENTER)
+            t = self._label(cls="q-title", width=34)
+            t.set_text(it["title"])
+            a = self._label(cls="q-artist", width=40)
+            if it.get("artists"):
+                a.set_markup(artist_markup(it["artists"]))
+                a.connect("activate-link", self._open_uri)
+            else:
+                a.set_text(it["artist"])
+            text.pack_start(t, False, False, 0)
+            text.pack_start(a, False, False, 0)
+            row.pack_start(text, True, True, 0)
+
+            # Time at the far right, the play icon just before it; the icon
+            # is there all along (so nothing shifts), but invisible and inert
+            # until the row is hovered.
+            d = self._label(cls="time", ellipsize=False)
+            d.set_text(fmt_time(it["duration"]))
+            row.pack_end(d, False, False, 0)
+
+            play = Gtk.Button(label="\uf04b")
+            play.set_relief(Gtk.ReliefStyle.NONE)
+            play.set_valign(Gtk.Align.CENTER)
+            play.get_style_context().add_class("q-play")
+            play.set_opacity(0)
+            play.connect("clicked", lambda _b, n=i: self.play_from_queue(n))
+            row.pack_end(play, False, False, 0)
+
+            row.get_style_context().add_class("q-row")
+            hover = Gtk.EventBox()
+            hover.add(row)
+            hover.connect("enter-notify-event", self._row_hover, row, play, True)
+            hover.connect("leave-notify-event", self._row_hover, row, play, False)
+            box.pack_start(hover, False, False, 0)
+        return box
+
+    def _row_hover(self, _w, ev, row, play, inside):
+        # Moving onto the play button is a leave into a child: still inside.
+        if not inside and ev.detail == Gdk.NotifyType.INFERIOR:
+            return
+        ctx = row.get_style_context()
+        (ctx.add_class if inside else ctx.remove_class)("hover")
+        play.set_opacity(1 if inside else 0)
+
+    # ---- play from the queue ---------------------------------------------
+
+    def play_from_queue(self, n):
+        """Skip forward n tracks, as Spotify does when you play a song from
+        its queue (the songs before it are dropped, the context carries on).
+        Done over MPRIS, one Next per track change, so it needs no Premium."""
+        if self.skip_left or n < 1:
+            return
+        self.skip_left = n - 1
+        self._arm_skip_timeout()
+        # The list is about to change: say so right away.
+        self.heading_spinner.show()
+        self.heading_spinner.start()
+        self.player.next()
+
+    def _arm_skip_timeout(self):
+        if self.skip_timer:
+            GLib.source_remove(self.skip_timer)
+        # A Next that never produced a track change: give up, don't stall.
+        self.skip_timer = GLib.timeout_add(2000, self._skip_timed_out)
+
+    def _skip_timed_out(self):
+        self.skip_timer = None
+        self.skip_left = 0
+        self._load_queue()  # wherever it got to, show that track's queue
+        return False
+
+    def _skip_step(self):
+        """Called on every track change while skipping."""
+        if self.skip_left > 0:
+            self.skip_left -= 1
+            self._arm_skip_timeout()
+            self.player.next()
+        elif self.skip_timer:
+            GLib.source_remove(self.skip_timer)
+            self.skip_timer = None
+
+    def _set_thumb(self, area, path):
+        if not self.alive:
+            return
+        try:
+            area.pixbuf = load_scaled(path, THUMB) if path else None
+        except GLib.Error:
+            area.pixbuf = None
+        area.queue_draw()
+
+    # ---- input -----------------------------------------------------------
+
+    def _seek_start(self, *_):
+        self.seeking = True
+        return False
+
+    def _seek_end(self, *_):
+        GLib.idle_add(self._do_seek)
+        return False
+
+    def _do_seek(self):
+        try:
+            self.player.set_position(int(self.scale.get_value() * 1e6))
+        except GLib.Error:
+            pass
+        self.seeking = False
+        return False
+
+    def _open_app(self, *_):
+        subprocess.Popen([str(SCRIPTS / "spotify-toggle.sh")],
+                         start_new_session=True)
+        self.destroy()
+
+    def _on_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.destroy()
+
+
+# --------------------------------------------------------------------------
+# Hover daemon
+# --------------------------------------------------------------------------
+
+POLL_MS = 100
+HOVER_OPEN_MS = 250
+MODULE_STATE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "spotify-module"
+
+
+def load_css():
+    css = Gtk.CssProvider()
+    try:
+        css.load_from_data((WAYBAR / "colors.css").read_bytes() + CSS)
+    except (OSError, GLib.Error):
+        css.load_from_data(FALLBACK_COLORS + CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+
+def hypr(cmd):
+    path = (Path(os.environ["XDG_RUNTIME_DIR"]) / "hypr"
+            / os.environ["HYPRLAND_INSTANCE_SIGNATURE"] / ".socket.sock")
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(str(path))
+        s.sendall(cmd.encode())
+        data = b""
+        while chunk := s.recv(65536):
+            data += chunk
+    return json.loads(data)
+
+
+class PillMeasure:
+    """Offscreen copy of waybar's spotify group, styled by waybar's own
+    style.css, so its width matches the real pill whatever the text."""
+
+    NAMES = ("custom-spotify-prev", "custom-spotify-playpause",
+             "custom-spotify-next", "custom-spotify")
+
+    def __init__(self):
+        css = Gtk.CssProvider()
+        try:
+            css.load_from_path(str(WAYBAR / "style.css"))
+        except GLib.Error as e:
+            print(f"spotify-popup: {e}", file=sys.stderr)
+        self.box = Gtk.Box()
+        self.box.set_name("spotify")
+        self.labels = []
+        for name in self.NAMES:
+            lbl = Gtk.Label()
+            lbl.set_name(name)
+            self.box.pack_start(lbl, False, False, 0)
+            self.labels.append(lbl)
+        for w in (self.box, *self.labels):
+            w.get_style_context().add_provider(
+                css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.win = Gtk.OffscreenWindow()
+        self.win.add(self.box)
+        self.win.show_all()
+
+    def width(self, status, markup):
+        glyphs = ("", "" if status == "playing" else "", "")
+        for lbl, g in zip(self.labels, glyphs):
+            lbl.set_text(g)
+        self.labels[3].set_markup(markup)
+        return self.box.get_preferred_width()[1]
+
+
+class Daemon:
+    def __init__(self):
+        self.popup = None
+        self.queue_cache = {}
+        self.measure = PillMeasure()
+        self.state_mtime = None
+        self.status = "closed"
+        self.pill_w = 0
+        self.bar = None
+        self.bar_age = 0
+        self.hover = 0
+        self.away = 0
+        GLib.timeout_add(POLL_MS, self.poll)
+
+    def show(self):
+        if self.popup:
+            return
+        try:
+            player = Playerctl.Player.new(PLAYER)
+        except GLib.Error:
+            return
+        self.away = 0
+        self.popup = Popup(player, self._closed, self.queue_cache)
+        self.popup.show_all()
+
+    def _closed(self):
+        self.popup = None
+        self.hover = 0
+
+    def read_state(self):
+        try:
+            mtime = MODULE_STATE.stat().st_mtime_ns
+        except OSError:
+            self.status = "closed"
+            return
+        if mtime == self.state_mtime:
+            return
+        self.state_mtime = mtime
+        status, _, markup = MODULE_STATE.read_text().rstrip("\n").partition("\x1f")
+        self.status = status
+        self.pill_w = self.measure.width(status, markup)
+
+    def bar_rect(self):
+        # The bar barely ever moves: re-read its geometry every few seconds.
+        self.bar_age -= 1
+        if self.bar is None or self.bar_age <= 0:
+            self.bar_age = 30
+            self.bar = None
+            for mon in hypr("j/layers").values():
+                for layers in mon["levels"].values():
+                    for l in layers:
+                        if l["namespace"] == "waybar":
+                            self.bar = (l["x"], l["y"], l["w"], l["h"])
+        return self.bar
+
+    def poll(self):
+        try:
+            self._poll()
+        except Exception as e:  # Hyprland restarting, socket hiccup...
+            print(f"spotify-popup: {e}", file=sys.stderr)
+            self.bar = None
+        return True
+
+    def _poll(self):
+        self.read_state()
+        bar = self.bar_rect()
+        if not bar:
+            return
+        cur = hypr("j/cursorpos")
+        cx, cy = cur["x"], cur["y"]
+        bx, by, _bw, bh = bar
+        on_pill = bx <= cx < bx + self.pill_w and by <= cy < by + bh
+
+        if self.popup is None:
+            if on_pill and self.status in ("playing", "paused"):
+                self.hover += 1
+                if (self.hover * POLL_MS >= HOVER_OPEN_MS
+                        and not hypr("j/activeworkspace").get("hasfullscreen")):
+                    self.show()
+            else:
+                self.hover = 0
+            return
+
+        # Panel open: the pill, the gap under the bar and the panel all count.
+        # The window is taller than the panel (see Popup): use the panel.
+        alloc = self.popup.panel.get_allocation()
+        pw, ph = alloc.width, alloc.height
+        px, top = bx, by + bh
+        bottom = top + 6 + ph + 2
+        in_panel = px <= cx < px + pw and top <= cy < bottom
+        if on_pill or in_panel:
+            self.away = 0
+        else:
+            self.away += 1
+            if self.away * POLL_MS >= LEAVE_CLOSE_MS:
+                self.popup.destroy()
+
+
+def main():
+    try:
+        old = int(PID_FILE.read_text())
+        if old != os.getpid():
+            os.kill(old, signal.SIGTERM)  # a waybar restart: take over
+    except (OSError, ValueError):
+        pass
+    PID_FILE.write_text(str(os.getpid()))
+
+    load_css()
+    daemon = Daemon()
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1,
+                         lambda: daemon.show() or True)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: Gtk.main_quit() or False)
+    if "--show" in sys.argv:
+        GLib.idle_add(daemon.show)
+    try:
+        Gtk.main()
+    finally:
+        try:
+            if PID_FILE.read_text() == str(os.getpid()):
+                PID_FILE.unlink()
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    main()

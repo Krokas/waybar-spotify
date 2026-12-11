@@ -1,0 +1,44 @@
+// Merge into ~/.config/waybar/config(.jsonc).
+// The group must be the FIRST module in "modules-left": the hover panel
+// measures the pill from the bar's left edge.
+{
+  "modules-left": ["group/spotify"],
+
+  "group/spotify": {
+    "orientation": "horizontal",
+    "modules": ["custom/spotify-prev", "custom/spotify-playpause", "custom/spotify-next", "custom/spotify"]
+  },
+  "custom/spotify": {
+    "format": "{}",
+    "return-type": "json",
+    "exec": "~/.config/waybar/scripts/spotify-status.sh",
+    "tooltip": false,
+    "on-click": "~/.config/waybar/scripts/spotify-popup.sh",
+    "on-click-right": "~/.config/waybar/scripts/spotify-toggle.sh",
+    "on-click-middle": "playerctl -p spotify position 0",
+    "on-scroll-up": "playerctl -p spotify next",
+    "on-scroll-down": "playerctl -p spotify previous"
+  },
+  // The buttons are re-run on signal 5 (SIGRTMIN+5), sent by spotify-status.sh.
+  "custom/spotify-prev": {
+    "exec": "~/.config/waybar/scripts/spotify-button.sh prev",
+    "interval": "once",
+    "signal": 5,
+    "tooltip": false,
+    "on-click": "playerctl -p spotify previous"
+  },
+  "custom/spotify-playpause": {
+    "exec": "~/.config/waybar/scripts/spotify-button.sh playpause",
+    "interval": "once",
+    "signal": 5,
+    "tooltip": false,
+    "on-click": "playerctl -p spotify play-pause"
+  },
+  "custom/spotify-next": {
+    "exec": "~/.config/waybar/scripts/spotify-button.sh next",
+    "interval": "once",
+    "signal": 5,
+    "tooltip": false,
+    "on-click": "playerctl -p spotify next"
+  }
+}

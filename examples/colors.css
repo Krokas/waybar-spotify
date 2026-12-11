@@ -1,0 +1,10 @@
+/* ~/.config/waybar/colors.css: the colour names the bar CSS and the popup use.
+   Catppuccin Mocha with its lavender accent; swap in your own, or generate
+   this file from your wallpaper (matugen, pywal...). Without the file the
+   popup falls back to these same values. */
+@define-color accent   #b4befe;
+@define-color base     #1e1e2e;
+@define-color surface0 #313244;
+@define-color overlay0 #6c7086;
+@define-color text     #cdd6f4;
+@define-color subtext  #a6adc8;

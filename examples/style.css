@@ -1,0 +1,36 @@
+/* Add to ~/.config/waybar/style.css.
+   The colours come from a colors.css next to it (see colors.css in this
+   folder); the popup reads the same file. */
+
+@import "colors.css";
+
+* {
+  font-family: "CaskaydiaCove Nerd Font Propo";
+  font-size: 13px;
+}
+
+/* The whole group is one rounded pill */
+#spotify {
+  background-color: alpha(@base, 0.85);
+  border: 1px solid alpha(@accent, 0.35);
+  border-radius: 10px;
+  padding: 4px 12px;
+  color: @accent;
+}
+
+/* ...and its children sit flat inside it */
+#custom-spotify-prev,
+#custom-spotify-playpause,
+#custom-spotify-next,
+#custom-spotify {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0 6px;
+}
+
+#custom-spotify-prev:hover,
+#custom-spotify-playpause:hover,
+#custom-spotify-next:hover {
+  color: @text;
+}
