@@ -3,7 +3,11 @@
 A Spotify module for [Waybar](https://github.com/Alexays/Waybar) on
 [Hyprland](https://hyprland.org): a now-playing pill in the bar with
 previous / play-pause / next buttons, and a drop-down panel that opens when
-you rest the pointer on the pill.
+you rest the pointer on the pill, or with a command.
+
+The two parts are independent: use the pill, the panel, both, or neither
+(only the [commands](#commands-and-key-bindings)); see
+[Ways to use it](#ways-to-use-it).
 
 ![The module at the top left of the bar, with its panel open below it](screenshots/2026-12-11_16-59.png)
 
@@ -29,22 +33,37 @@ your choosing.
 
 ## Where it is used
 
-It is a module of a Waybar bar on a Hyprland desktop, placed at the left end
-of the bar, as in the screenshot above. By default the panel drops down under
-it from a bar at the top of the screen; with the bar at the bottom, set the
-panel's `anchor` to a `bottom-*` position.
+On a Hyprland desktop. The pill is a module of a Waybar bar, placed at the
+left end of the bar, as in the screenshot above. By default the panel drops
+down under it from a bar at the top of the screen; with the bar at the bottom,
+set the panel's `anchor` to a `bottom-*` position. Without the pill the panel
+is a standalone pop-up you open with a key or any launcher.
 
 It controls the Spotify **desktop app** running on the same machine (over
 MPRIS, through `playerctl`). Spotify playing on another device (phone,
 Connect speaker) is not shown.
 
+## Ways to use it
+
+| Setup | Waybar `exec` of `custom/spotify` | Panel opens by |
+|---|---|---|
+| Pill + panel on hover (default) | `spotify-status.sh` | resting on the pill, a click, or a command |
+| Pill + panel on click | `spotify-status.sh --panel click` | a click (`waybar-spotify panel`) or a command |
+| Pill only | `spotify-status.sh --panel none` | nothing (commands can still open it) |
+| Panel only, no pill | leave the module out | a command, e.g. a key bound to `waybar-spotify panel-toggle` |
+| Neither | leave the module out | not used: bind `app`, `play-pause`, `next`... |
+
+Without the pill, the panel's process starts with the first `panel-*`
+command; to have it ready at login, autostart `waybar-spotify panel-daemon`.
+It only listens on its socket then: no polling while the panel is closed.
+
 ## How it works
 
 | File | Role |
 |---|---|
-| `scripts/spotify-status.sh` | Waybar `custom/spotify` module. Follows `playerctl -F` and prints one JSON line per change (text, class `playing` / `paused` / `closed`). Starts `spotify-popup.py` in the background and stops it when Waybar exits. After each update it sends Waybar `SIGRTMIN+5` so the buttons refresh. |
+| `scripts/spotify-status.sh` | Waybar `custom/spotify` module. Follows `playerctl -F` and prints one JSON line per change (text, class `playing` / `paused` / `closed`). Starts `spotify-popup.py` in the background (`--panel hover`, the default, with hover; `click` without; `none` not at all) and stops it when Waybar exits. After each update it sends Waybar `SIGRTMIN+5` so the buttons refresh. |
 | `scripts/spotify-button.sh` | The three transport buttons (`prev`, `playpause`, `next`). Print nothing when no player exists, which hides them. |
-| `scripts/spotify-popup.py` | Background process (GTK 3, layer-shell). Polls the pointer through Hyprland's IPC socket ten times a second (about 0.4 % CPU); resting 250 ms on the pill opens the panel, leaving pill and panel for 500 ms closes it. Measures the pill with an offscreen copy styled by Waybar's own `style.css`, so the hover area matches whatever text is shown. Does not open over fullscreen windows. Reads the [panel settings](#panel-position-and-size) each time it opens. `SIGUSR1` opens the panel; `SIGUSR2` opens it pinned or closes it; Escape closes it. |
+| `scripts/spotify-popup.py` | The panel's process (GTK 3, layer-shell). Takes `show` / `hide` / `toggle` / `click` on a socket (`--send CMD`; the `panel-*` commands use it). With `--hover` it also polls the pointer through Hyprland's IPC socket ten times a second (about 0.4 % CPU): resting 250 ms on the pill opens the panel, leaving pill and panel for 500 ms closes it; it measures the pill with an offscreen copy styled by Waybar's own `style.css`, so the hover area matches whatever text is shown, and does not open over fullscreen windows. Without `--hover` it polls only while the panel is open. Reads the [panel settings](#panel-position-and-size) each time it opens. Escape closes the panel. |
 | `scripts/waybar-spotify` | The command-line entry point: every action of the module (see [Commands](#commands-and-key-bindings)). The Waybar mouse actions call it too. |
 | `scripts/spotify-toggle.sh` | Shows / hides the Spotify window on `special:spotify`, launching it first if needed; pulls it back if it was dragged to a normal workspace. Takes `toggle`, `show` or `hide`. |
 
@@ -56,7 +75,8 @@ Runtime files:
 
 | Path | Contents |
 |---|---|
-| `$XDG_RUNTIME_DIR/spotify-popup.pid` | PID of the background process |
+| `$XDG_RUNTIME_DIR/spotify-popup.pid` | PID of the panel's process (a new one replaces the old) |
+| `$XDG_RUNTIME_DIR/spotify-popup.sock` | Its command socket, mode 600 |
 | `$XDG_RUNTIME_DIR/spotify-module` | Last state and text of the pill (written by `spotify-status.sh`, read by the popup to measure it) |
 | `~/.config/spotify-popup/config.ini` | Panel position and size (optional, see [Panel position and size](#panel-position-and-size)) |
 | `~/.config/spotify-popup/client_id` | Your Spotify app's client ID (queue only) |
@@ -69,8 +89,11 @@ Runtime files:
 
 | Command | Does |
 |---|---|
-| `waybar-spotify panel` | Opens the panel, as a click on the pill does; it closes once the pointer leaves it. Launches Spotify instead if it isn't running. |
-| `waybar-spotify panel-toggle` | Opens the panel *pinned*: it stays open without the pointer until you run the command again, press Escape, or move the pointer onto it and away. Closes it if it is open. Meant for a key binding. |
+| `waybar-spotify panel-show` | Opens the panel. It stays open until `panel-hide`, `panel-toggle`, Escape, or the pointer has been on it and left. |
+| `waybar-spotify panel-hide` | Closes the panel. |
+| `waybar-spotify panel-toggle` | Opens (as `panel-show`) or closes the panel. Meant for a key binding. |
+| `waybar-spotify panel` | As a click on the pill: with hover on, the panel closes once the pointer leaves pill and panel; without hover it acts as `panel-show`. |
+| `waybar-spotify panel-daemon [--hover]` | Runs the panel's process in the foreground: to autostart it without the pill, or to see its errors. The other `panel-*` commands start it in the background when it isn't running. |
 | `waybar-spotify app` | Shows / hides the Spotify window, launching Spotify if needed. |
 | `waybar-spotify app-show`, `app-hide` | Only shows / only hides it. |
 | `waybar-spotify play-pause`, `next`, `previous` | Playback. |
@@ -79,12 +102,18 @@ Runtime files:
 | `waybar-spotify login` | One-time Spotify Web API login for the queue. |
 | `waybar-spotify help` | Lists the commands. |
 
+When Spotify isn't running, `panel`, `panel-show` and `panel-toggle` open the
+Spotify window instead (the panel has nothing to show yet).
+
 Bind them in Hyprland's Lua config with keys of your choosing, for example:
 
 ```lua
 local spotify = os.getenv("HOME") .. "/.local/bin/waybar-spotify"
 hl.bind("<mods> + <key>", hl.dsp.exec_cmd(spotify .. " app"))
 hl.bind("<mods> + <key>", hl.dsp.exec_cmd(spotify .. " panel-toggle"))
+
+-- Panel without the pill, ready at login (optional; it also starts on demand)
+hl.on("hyprland.start", function() hl.exec_cmd(spotify .. " panel-daemon") end)
 ```
 
 Any other launcher, hotkey daemon or terminal can run them the same way.
@@ -97,9 +126,10 @@ Any other launcher, hotkey daemon or terminal can run them the same way.
   `spotify-toggle.sh` dispatches `hl.dsp.*` calls, and the popup reads
   `HYPRLAND_INSTANCE_SIGNATURE` to talk to Hyprland's socket. Other
   compositors are not supported.
-- Waybar (tested with 0.16), with the `group/spotify` module **first** in
-  `modules-left` (the hover area is measured from the bar's left end). The bar
-  can be at the top (default panel position) or the bottom (set `anchor`).
+- For the pill: Waybar (tested with 0.16), with the `group/spotify` module
+  **first** in `modules-left` (the hover area is measured from the bar's left
+  end). The bar can be at the top (default panel position) or the bottom (set
+  `anchor`). The panel and the commands work without Waybar.
 - The Spotify desktop client (any packaging that puts a `spotify` command on
   `PATH` and opens a window with class `Spotify`).
 
@@ -107,7 +137,7 @@ Any other launcher, hotkey daemon or terminal can run them the same way.
 
 | Package | Used for |
 |---|---|
-| `waybar` | the bar |
+| `waybar` | the pill (not needed for the panel or the commands) |
 | `playerctl` | MPRIS control, and its GObject introspection data (`Playerctl-2.0`) for the popup |
 | `jq` | JSON output of the module, parsing `hyprctl` output |
 | `python` (3.8+), `python-gobject`, `python-cairo` | the popup |
@@ -123,8 +153,9 @@ gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1`.
 The bar CSS and the popup use these GTK colour names: `@accent`, `@base`,
 `@surface0`, `@overlay0`, `@text`, `@subtext`. Define them in
 `~/.config/waybar/colors.css` (see [examples/colors.css](examples/colors.css)),
-by hand or generated from your wallpaper. If the file is missing, the popup
-falls back to Catppuccin Mocha.
+by hand or generated from your wallpaper; the panel reads it there even
+without Waybar (or from `$WAYBAR_CONFIG_DIR`). If the file is missing, the
+panel falls back to Catppuccin Mocha.
 
 **Queue (optional)**
 
@@ -145,9 +176,10 @@ cd ~/code/waybar-spotify
 command elsewhere with `BIN_DIR=...`, and skips existing files that are not
 symlinks.
 
-Then merge the snippets by hand:
+Then merge the snippets by hand (without the pill, skip 1 and 2):
 
-1. [examples/waybar-config.jsonc](examples/waybar-config.jsonc) into your Waybar `config`.
+1. [examples/waybar-config.jsonc](examples/waybar-config.jsonc) into your Waybar
+   `config`; pick the panel mode there ([Ways to use it](#ways-to-use-it)).
 2. [examples/style.css](examples/style.css) into your Waybar `style.css`, and
    [examples/colors.css](examples/colors.css) next to it if you have no colours yet.
 3. [examples/hyprland.lua](examples/hyprland.lua) into your Hyprland config
@@ -156,7 +188,8 @@ Then merge the snippets by hand:
 4. Optional: copy [examples/config.ini](examples/config.ini) to
    `~/.config/spotify-popup/config.ini` to move or resize the panel
    ([details](#panel-position-and-size)).
-5. Restart Waybar (`pkill waybar; waybar &`). The popup starts with it.
+5. Restart Waybar (`pkill waybar; waybar &`). The panel's process starts
+   with the pill (or with the first `panel-*` command).
 
 If Waybar's config is not in `~/.config/waybar`, set `WAYBAR_CONFIG_DIR` for
 Waybar so the popup finds `colors.css` and `style.css`, and adjust the paths
@@ -223,9 +256,12 @@ Constants at the top of the files:
 
 ## Troubleshooting
 
-- **Panel never opens**: check that `group/spotify` is first in
-  `modules-left`, that the layer namespace is `waybar` (`hyprctl layers`), and
-  run `~/.config/waybar/scripts/spotify-popup.py --show` in a terminal to see errors.
+- **Panel never opens on hover**: check that the pill runs in hover mode
+  (`spotify-status.sh` without `--panel`), that `group/spotify` is first in
+  `modules-left`, and that the layer namespace is `waybar` (`hyprctl layers`).
+- **Panel never opens at all**: stop the running one and run
+  `waybar-spotify panel-daemon` in a terminal, then `waybar-spotify panel-show`
+  from another, to see its errors. Spotify itself has to be running.
 - **Hover area too wide or too narrow**: the popup measures the pill with
   Waybar's `style.css`; it has to contain the `#spotify` / `#custom-spotify*`
   rules shown in the example.
@@ -233,12 +269,12 @@ Constants at the top of the files:
   was revoked or the app's redirect URI doesn't match).
 - **No Next up**: it is hidden while paused, and when `queue_length = 0`
   (check with `waybar-spotify config`).
-- **Panel closes right after a key opens it**: bind `waybar-spotify
-  panel-toggle`, not `panel`; `panel` behaves like a click and closes once the
-  pointer is away from the pill and panel.
+- **Panel closes right after a key opens it**: bind `panel-toggle` or
+  `panel-show`, not `panel`; with hover on, `panel` behaves like a click and
+  closes once the pointer is away from the pill and panel.
 - **Settings ignored**: `waybar-spotify config` shows the file it reads and the
   values in use; warnings about bad values go to stderr, visible when running
-  `spotify-popup.py --show` in a terminal.
+  `waybar-spotify panel-daemon` in a terminal.
 - **Nerd Font glyphs show as boxes**: the font isn't installed, or the
   `font-family` names a font without the icons.
 

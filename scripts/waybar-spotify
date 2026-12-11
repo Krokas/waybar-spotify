@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
 # Command-line entry point of the waybar spotify module: every action the
 # bar's mouse bindings use, so you can bind them to keys of your choosing.
+# The panel works without the bar pill: these commands start it on demand.
 # See `waybar-spotify help`.
 
 # Resolve symlinks (install.sh links this into ~/.local/bin) to find the
 # other scripts of the module next to the real file.
 DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 PLAYER=spotify
-PID_FILE=${XDG_RUNTIME_DIR:-/tmp}/spotify-popup.pid
 
 usage() {
   cat <<USAGE
 Usage: ${0##*/} COMMAND
 
-Panel (the drop-down under the bar module)
-  panel           open it, like a click on the module
-                  (launches Spotify instead if it isn't running)
-  panel-toggle    open it pinned (stays open without the pointer), or close it
+Panel (the drop-down with cover, controls and queue; needs no bar pill)
+  panel-show      open it; it stays open until hidden, Escape, or the pointer
+                  has been on it and left
+  panel-hide      close it
+  panel-toggle    open (as panel-show) or close it
+  panel           as a click on the pill: with hover on, it closes once the
+                  pointer leaves pill and panel; otherwise as panel-show
+  panel-daemon [--hover]
+                  run the panel's process in the foreground (autostart it, or
+                  see its errors); --hover opens it on resting over the pill.
+                  The panel-* commands start it when it isn't running.
+  The opening commands launch Spotify instead when it isn't running.
 
 Spotify window (kept on Hyprland's special:spotify workspace)
   app             show / hide it, launching Spotify if needed
@@ -33,20 +41,31 @@ Setup
 USAGE
 }
 
-popup_signal() {  # SIGNAL FALLBACK_FLAG: signal the panel's process, or start it
+panel() {  # show|hide|toggle|click: tell the panel's process, starting it if needed
+  if [[ $1 == hide ]]; then
+    python3 "$DIR/spotify-popup.py" --send hide
+    rc=$?
+    (( rc == 3 )) && exit 0  # not running: nothing open
+    exit "$rc"
+  fi
   if ! playerctl -p "$PLAYER" status >/dev/null 2>&1; then
-    exec "$DIR/spotify-toggle.sh" show
+    exec "$DIR/spotify-toggle.sh" show  # no player, no panel: open the app
   fi
-  if [[ -f $PID_FILE ]] && kill "-$1" "$(<"$PID_FILE")" 2>/dev/null; then
-    exit 0
-  fi
-  # Background process not running (waybar not up?): start it ourselves.
-  setsid python3 "$DIR/spotify-popup.py" "$2" >/dev/null 2>&1 &
+  python3 "$DIR/spotify-popup.py" --send "$1"
+  case $? in
+    0) ;;
+    3) # Not running (no pill, or waybar down): start it without hover.
+       setsid python3 "$DIR/spotify-popup.py" --do "$1" >/dev/null 2>&1 & ;;
+    *) exit 1 ;;
+  esac
 }
 
 case $1 in
-  panel)        popup_signal USR1 --show ;;
-  panel-toggle) popup_signal USR2 --toggle ;;
+  panel)        panel click ;;
+  panel-show)   panel show ;;
+  panel-hide)   panel hide ;;
+  panel-toggle) panel toggle ;;
+  panel-daemon) shift; exec python3 "$DIR/spotify-popup.py" "$@" ;;
   app)          exec "$DIR/spotify-toggle.sh" toggle ;;
   app-show)     exec "$DIR/spotify-toggle.sh" show ;;
   app-hide)     exec "$DIR/spotify-toggle.sh" hide ;;

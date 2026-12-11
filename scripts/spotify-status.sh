@@ -3,11 +3,29 @@
 # playerctl -F blocks until a player appears, so this keeps running across
 # Spotify restarts and never needs a polling interval.
 #
+# Usage: spotify-status.sh [--panel hover|click|none]
+#   hover (default): run the panel's process, opening it on resting over the pill
+#   click: run it without hover; open it with a click (`waybar-spotify panel`)
+#   none:  no panel; the pill only (the panel-* commands can still start one)
+#
 # After every update it pokes waybar with SIGRTMIN+5 so the transport buttons
 # (spotify-button.sh) re-evaluate at the same moment.
 
 PLAYER=spotify
 MAX_LEN=35
+
+PANEL=hover
+while (( $# )); do
+  case $1 in
+    --panel) PANEL=$2; shift 2 ;;
+    --panel=*) PANEL=${1#*=}; shift ;;
+    *) echo "usage: ${0##*/} [--panel hover|click|none]" >&2; exit 2 ;;
+  esac
+done
+case $PANEL in
+  hover|click|none) ;;
+  *) echo "${0##*/}: --panel: hover, click or none" >&2; exit 2 ;;
+esac
 SIGNAL=5
 
 SEP=$'\x1f'
@@ -71,8 +89,11 @@ emit() {
   nudge_buttons
 }
 
-# The hover panel lives as long as this script (killed by cleanup above).
-python3 "${0%/*}/spotify-popup.py" >/dev/null &
+# The panel's process lives as long as this script (killed by cleanup above).
+case $PANEL in
+  hover) python3 "${0%/*}/spotify-popup.py" --hover >/dev/null & ;;
+  click) python3 "${0%/*}/spotify-popup.py" >/dev/null & ;;
+esac
 
 # playerctl -F stays silent while no player exists, so paint the idle state once.
 [[ -z $(playerctl -p "$PLAYER" status 2>/dev/null) ]] && emit "" "" "" ""

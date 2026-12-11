@@ -12,6 +12,7 @@
   "custom/spotify": {
     "format": "{}",
     "return-type": "json",
+    // Panel mode: add "--panel click" (no hover) or "--panel none" (no panel).
     "exec": "~/.config/waybar/scripts/spotify-status.sh",
     "tooltip": false,
     "on-click": "~/.config/waybar/scripts/waybar-spotify panel",

@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Drop-down Spotify panel under the waybar spotify module.
+"""Drop-down Spotify panel (works with or without the waybar pill).
 
 Shows the current track with its cover, a seek bar, transport buttons and,
 if the Spotify Web API is set up, the next few songs in the queue.
 
-Runs in the background for as long as waybar does (spotify-status.sh starts
-it). Polls the pointer through Hyprland's socket: resting on the spotify pill
-opens the panel, leaving both pill and panel closes it. SIGUSR1 (a click on
-the module, via `waybar-spotify panel`) opens it too; Escape closes it.
-SIGUSR2 (`waybar-spotify panel-toggle`, for key bindings) opens it pinned,
-so it stays without the pointer, or closes it if it is open.
+Runs as a background process. Commands reach it over a socket in
+$XDG_RUNTIME_DIR (`waybar-spotify panel-show|panel-hide|panel-toggle|panel`,
+which start it if needed). With --hover (how the pill's spotify-status.sh
+starts it) it also polls the pointer through Hyprland's socket: resting on
+the pill opens the panel, leaving both pill and panel closes it.
 
 Queue setup (once):
   1. https://developer.spotify.com/dashboard -> Create app, Web API,
@@ -293,6 +292,26 @@ def cached_image(url):
 if len(sys.argv) > 1 and sys.argv[1] == "--login":
     login()
     sys.exit(0)
+
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+CONTROL_SOCK = RUNTIME / "spotify-popup.sock"
+COMMANDS = ("show", "hide", "toggle", "click")
+
+
+def send(cmd):
+    """Hand cmd to the running panel process. False if none is running."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        try:
+            s.sendto(cmd.encode(), str(CONTROL_SOCK))
+            return True
+        except (FileNotFoundError, ConnectionRefusedError):
+            return False
+
+
+if len(sys.argv) > 2 and sys.argv[1] == "--send":
+    if sys.argv[2] not in COMMANDS:
+        sys.exit(f"--send: one of {', '.join(COMMANDS)}")
+    sys.exit(0 if send(sys.argv[2]) else 3)
 
 if len(sys.argv) > 1 and sys.argv[1] == "--print-config":
     print(f"# {CONFIG_FILE}" + ("" if CONFIG_FILE.exists() else " (not there: defaults)"))
@@ -1177,10 +1196,14 @@ class PillMeasure:
 
 
 class Daemon:
-    def __init__(self):
+    """Owns the panel. Opened by commands (see handle) and, with hover, by
+    resting the pointer on the waybar pill."""
+
+    def __init__(self, hover):
+        self.hover_mode = hover
         self.popup = None
         self.queue_cache = {}
-        self.measure = PillMeasure()
+        self.measure = PillMeasure() if hover else None
         self.state_mtime = None
         self.status = "closed"
         self.pill_w = 0
@@ -1189,16 +1212,29 @@ class Daemon:
         self.bar_age = 0
         self.hover = 0
         self.away = 0
-        # Opened from the keyboard: stays open until the pointer has been on
-        # it and left, or it is toggled / Escaped away.
+        # Opened by a command: stays open until the pointer has been on it
+        # and left, or it is hidden / toggled / Escaped away.
         self.pinned = False
         GLib.timeout_add(POLL_MS, self.poll)
 
-    def toggle(self):
-        if self.popup:
-            self.popup.destroy()
-        else:
-            self.show(pinned=True)
+    def handle(self, cmd):
+        if cmd == "show":
+            if self.popup:
+                self.pinned = True
+            else:
+                self.show(pinned=True)
+        elif cmd == "hide":
+            if self.popup:
+                self.popup.destroy()
+        elif cmd == "toggle":
+            if self.popup:
+                self.popup.destroy()
+            else:
+                self.show(pinned=True)
+        elif cmd == "click":
+            # As a click on the pill: with hover the pointer is on the pill,
+            # so leaving closes it; without hover it stays like "show".
+            self.show(pinned=not self.hover_mode)
 
     def show(self, pinned=False):
         if self.popup:
@@ -1275,14 +1311,17 @@ class Daemon:
         return True
 
     def _poll(self):
-        self.read_state()
-        bar = self.bar_rect()
-        if not bar:
-            return
-        cur = hypr("j/cursorpos")
-        cx, cy = cur["x"], cur["y"]
-        bx, by, _bw, bh = bar
-        on_pill = bx <= cx < bx + self.pill_w and by <= cy < by + bh
+        if not self.hover_mode and self.popup is None:
+            return  # nothing to watch: no IPC at all
+        on_pill = False
+        if self.hover_mode:
+            self.read_state()
+            bar = self.bar_rect()
+            if bar:
+                cur = hypr("j/cursorpos")
+                bx, by, _bw, bh = bar
+                on_pill = (bx <= cur["x"] < bx + self.pill_w
+                           and by <= cur["y"] < by + bh)
 
         if self.popup is None:
             if on_pill and self.status in ("playing", "paused"):
@@ -1296,7 +1335,8 @@ class Daemon:
 
         # Panel open: the pill and the panel both count (crossing the gap
         # between them is covered by LEAVE_CLOSE_MS).
-        in_panel = self._in_panel(cx, cy)
+        cur = hypr("j/cursorpos")
+        in_panel = self._in_panel(cur["x"], cur["y"])
         if in_panel is None:
             return  # just opening: neither touched (unpins) nor left (closes)
         if on_pill or in_panel:
@@ -1308,35 +1348,66 @@ class Daemon:
                 self.popup.destroy()
 
 
+def control_socket(daemon):
+    """Datagram socket for `--send CMD` (see send)."""
+    try:
+        CONTROL_SOCK.unlink()
+    except FileNotFoundError:
+        pass
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    sock.bind(str(CONTROL_SOCK))
+    CONTROL_SOCK.chmod(0o600)
+
+    def readable(*_):
+        cmd = sock.recv(64).decode(errors="replace").strip()
+        if cmd in COMMANDS:
+            daemon.handle(cmd)
+        return True
+    GLib.io_add_watch(sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, readable)
+    return sock
+
+
 def main():
+    """spotify-popup.py [--hover] [--do show|hide|toggle|click]"""
     try:
         old = int(PID_FILE.read_text())
         if old != os.getpid():
-            os.kill(old, signal.SIGTERM)  # a waybar restart: take over
+            os.kill(old, signal.SIGTERM)  # e.g. a waybar restart: take over
     except (OSError, ValueError):
         pass
     PID_FILE.write_text(str(os.getpid()))
 
     load_css()
-    daemon = Daemon()
+    daemon = Daemon(hover="--hover" in sys.argv)
+    sock = control_socket(daemon)
+    # Older interface, still honoured: USR1 = click, USR2 = toggle.
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1,
-                         lambda: daemon.show() or True)
+                         lambda: daemon.handle("click") or True)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2,
-                         lambda: daemon.toggle() or True)
+                         lambda: daemon.handle("toggle") or True)
     for sig in (signal.SIGTERM, signal.SIGINT):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: Gtk.main_quit() or False)
-    if "--show" in sys.argv:
-        GLib.idle_add(daemon.show)
-    elif "--toggle" in sys.argv:
-        GLib.idle_add(daemon.toggle)
+    if "--do" in sys.argv:
+        i = sys.argv.index("--do")
+        cmd = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
+        if cmd in COMMANDS:
+            GLib.idle_add(lambda: daemon.handle(cmd) or False)
     try:
         Gtk.main()
     finally:
+        mine = False
         try:
-            if PID_FILE.read_text() == str(os.getpid()):
+            mine = PID_FILE.read_text() == str(os.getpid())
+            if mine:
                 PID_FILE.unlink()
         except OSError:
             pass
+        if mine:  # a successor binds its own socket; don't remove that one
+            try:
+                CONTROL_SOCK.unlink()
+            except OSError:
+                pass
+        sock.close()
 
 
 if __name__ == "__main__":
