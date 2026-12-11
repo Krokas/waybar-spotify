@@ -314,8 +314,9 @@ def api(method, path, params=None):
     """Call the Web API; the decoded JSON answer ({} when it has no body)."""
     token = access_token()
     if not token:
-        raise ApiError("Search needs the Spotify Web API: see \"Queue setup\" "
-                       "in the README, then run waybar-spotify login.")
+        raise ApiError("Search needs the Spotify Web API: see \"Queue and "
+                       "search setup\" in the README, then run "
+                       "waybar-spotify login.")
     url = "https://api.spotify.com/v1/" + path
     if params:
         url += "?" + urllib.parse.urlencode(params)
@@ -1495,8 +1496,8 @@ class Popup(Gtk.Window):
         if items is None:
             if not client_id() or not TOKEN_FILE.exists():
                 return self._message("Queue needs the Spotify Web API: see "
-                                     "\"Queue setup\" in the README, then run "
-                                     "waybar-spotify login.")
+                                     "\"Queue and search setup\" in the README, "
+                                     "then run waybar-spotify login.")
             return self._message("Couldn't load the queue.")
         if not items:
             return self._message("Queue is empty.")

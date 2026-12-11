@@ -3,7 +3,8 @@
 A Spotify module for [Waybar](https://github.com/Alexays/Waybar) on
 [Hyprland](https://hyprland.org): a now-playing pill in the bar with
 previous / play-pause / next buttons, and a drop-down panel that opens when
-you rest the pointer on the pill, or with a command.
+you rest the pointer on the pill, or with a command. The panel shows what is
+playing and what plays next, searches Spotify, and edits the queue.
 
 The two parts are independent: use the pill, the panel, both, or neither
 (only the [commands](#commands-and-key-bindings)); see
@@ -13,25 +14,19 @@ The two parts are independent: use the pill, the panel, both, or neither
 
 The panel shows:
 
-- the album cover, title, artists and album (artists and cover open their pages in Spotify),
+- the album cover, title, artists and album (artists and cover open their
+  pages in Spotify),
 - a seek bar with the elapsed and total time,
-- transport buttons and a button that brings up the Spotify window,
-- **Search**: the magnifier at the left end of the transport row opens a search
-  under it. Type to find songs, albums, artists or playlists (a tab for
-  each); hovering a result shows a play button and, except for artists, *add
-  to queue* (an album or playlist adds its songs, the first 100 at most). The
-  cover opens the song's album, the album, artist or playlist in Spotify, and
-  so do the names under the title (artists, album, playlist owner) and a
-  playlist's own name. The query and its results stay
-  until you clear the query: shutting the search or the panel only hides
-  them. Needs the Spotify Web API, see [Queue setup](#queue-setup-optional).
-- **Next up**: the next songs in the queue (five by default), each playable
-  with one click; click the heading to reload it. With the optional
-  [Spicetify extension](#remove-and-reorder-optional), the number turns into a
-  grip on hover (drag it to move the song) and the time into a ✕ (remove the
-  song). Needs the Spotify Web API,
-  see [Queue setup](#queue-setup-optional). Shown only while playing: when
-  paused the panel ends at the controls and the queue is not requested.
+- transport buttons, a search button at their left and a button that brings
+  up the Spotify window at the right,
+- **Search** (opened by the magnifier): songs, albums, artists and playlists,
+  to play or add to the queue,
+- **Next up**: the next songs in the queue (five by default), to play,
+  and with the optional Spicetify extension to reorder by dragging or remove.
+
+See [Search and Next up](#search-and-next-up) for what each part does. Both
+need the Spotify Web API ([setup](#queue-and-search-setup-optional)); the
+rest of the panel works without it.
 
 Its position (any corner, or centred at the top or bottom) and size are set in
 a [config file](#panel-position-and-size).
@@ -43,6 +38,38 @@ hides it.
 The module sets **no keyboard shortcuts**. Every action is a
 [`waybar-spotify` command](#commands-and-key-bindings) you can bind to keys of
 your choosing.
+
+## Search and Next up
+
+**Search.** The magnifier at the left of the transport buttons opens the
+search under them; it slides shut again with the magnifier or Escape.
+
+- Type in the field at the top; results appear as you type, under tabs for
+  *Songs*, *Albums*, *Artists* and *Playlists* (the tabs show once there are
+  results). Up to 10 of each kind (`SEARCH_LIMIT`).
+- Hovering a result shows **play** (▶) and, except for artists, **add to
+  queue**. An album or playlist adds its songs in order, the first 100 at most
+  (`QUEUE_ADD_MAX`); the panel says so when there were more.
+- The cover opens the song's album, the album, artist or playlist in Spotify;
+  the names under the title (artists, album, playlist owner) and a playlist's
+  own name are links too.
+- The query and its results stay until you clear the query: shutting the
+  search, or the whole panel, only hides them.
+- While the search is open the panel doesn't close when the pointer leaves it.
+
+**Next up.** The songs Spotify plays next, including those it adds on its own
+(autoplay). It is shown only while playing: when paused the panel ends at the
+controls and the queue is not requested.
+
+- Hovering a song shows **play** (▶): it skips ahead to that song, as playing
+  from the queue does in Spotify.
+- The cover opens the song's album; artist names open the artist.
+- Click the *NEXT UP* heading to reload the list.
+- With the [Spicetify extension](#remove-and-reorder-optional): hover a song's
+  number for a **grip** and drag the song up or down (the others slide out of
+  its way), or hover its time for a red **✕** to remove it; a removed song's
+  place is filled from further down the queue. The list then comes from the
+  Spotify app itself and follows changes to the queue made anywhere.
 
 ## Where it is used
 
@@ -77,9 +104,9 @@ It only listens on its socket then: no polling while the panel is closed.
 | `scripts/spotify-status.sh` | Waybar `custom/spotify` module. Follows `playerctl -F` and prints one JSON line per change (text, class `playing` / `paused` / `closed`). Starts `spotify-popup.py` in the background (`--panel hover`, the default, with hover; `click` without; `none` not at all) and stops it when Waybar exits. After each update it sends Waybar `SIGRTMIN+5` so the buttons refresh. |
 | `scripts/spotify-button.sh` | The three transport buttons (`prev`, `playpause`, `next`). Print nothing when no player exists, which hides them. |
 | `scripts/spotify-popup.py` | The panel's process (GTK 3, layer-shell); also the Web API client for the queue and the search. Takes `show` / `hide` / `toggle` / `click` on a socket (`--send CMD`; the `panel-*` commands use it). With `--hover` it also polls the pointer through Hyprland's IPC socket ten times a second (about 0.4 % CPU): resting 250 ms on the pill opens the panel, leaving pill and panel for 500 ms closes it (not while the search is open); it measures the pill with an offscreen copy styled by Waybar's own `style.css`, so the hover area matches whatever text is shown, and does not open over fullscreen windows. Without `--hover` it polls only while the panel is open. Reads the [panel settings](#panel-position-and-size) each time it opens. Escape closes the search, then the panel. |
-| `spicetify/waybar-spotify.js` | Optional [Spicetify](https://spicetify.app) extension: a bridge that lets the panel read the queue from the Spotify app and remove or move songs in it (the Web API can't). It connects to the panel's process over a WebSocket on `127.0.0.1:8899`; the panel accepts only Spotify's own origin. |
 | `scripts/waybar-spotify` | The command-line entry point: every action of the module (see [Commands](#commands-and-key-bindings)). The Waybar mouse actions call it too. |
 | `scripts/spotify-toggle.sh` | Shows / hides the Spotify window on `special:spotify`, launching it first if needed; pulls it back if it was dragged to a normal workspace. Takes `toggle`, `show` or `hide`. |
+| `spicetify/waybar-spotify.js` | Optional [Spicetify](https://spicetify.app) extension: a bridge that lets the panel read the queue from the Spotify app, remove or move songs in it (the Web API can't) and add many at once. It connects to the panel's process over a WebSocket on `127.0.0.1:8899` and retries quietly while that isn't running; the panel accepts only Spotify's own origin. |
 
 Default mouse actions on the pill (set in the Waybar config, change them
 freely): hover or left click = panel, right click = Spotify window,
@@ -96,6 +123,8 @@ Runtime files:
 | `~/.config/spotify-popup/client_id` | Your Spotify app's client ID (queue and search only) |
 | `~/.local/state/spotify-popup/token.json` | OAuth tokens, mode 600 (queue and search only) |
 | `~/.cache/spotify-popup/` | Downloaded cover images |
+| `127.0.0.1:8899` (TCP) | The panel's process listens here for the Spicetify extension (`BRIDGE_PORT`) |
+| `127.0.0.1:8898` (TCP) | Only during `waybar-spotify login`: receives the browser's redirect |
 
 ## Commands and key bindings
 
@@ -172,13 +201,15 @@ without Waybar (or from `$WAYBAR_CONFIG_DIR`). If the file is missing, the
 panel falls back to Catppuccin Mocha. Optionally `@red` (the remove button in
 Next up; Catppuccin's red when not defined).
 
-**Queue and search (optional)**
+**Search and Next up (optional)**
 
 - A Spotify account and a (free) Spotify developer app. Premium is needed
-  only to *add* songs to the queue from the search (a Web API rule); showing
-  the queue, playing a song from it (done by skipping over MPRIS), searching
-  and playing a search result (MPRIS `OpenUri`) work without it.
+  only to *add* songs to the queue through the Web API (a Web API rule);
+  showing the queue, playing a song from it (done by skipping over MPRIS),
+  searching and playing a search result (MPRIS `OpenUri`) work without it.
 - Port `8898` free on `127.0.0.1` during the one-time login.
+- For reordering and removing: [Spicetify](https://spicetify.app) (tested
+  with 2.46.7 on Spotify 1.3.4), and port `8899` free on `127.0.0.1`.
 
 ## Install
 
@@ -216,7 +247,7 @@ If Waybar's config is not in `~/.config/waybar`, set `WAYBAR_CONFIG_DIR` in the
 panel's environment (Waybar's, with the pill; your session's, without) so it
 finds `colors.css` and `style.css`, and adjust the paths in the Waybar config.
 
-### Queue setup (optional)
+### Queue and search setup (optional)
 
 MPRIS has no queue or search, so *Next up* and the search use the Spotify
 Web API:
@@ -259,13 +290,15 @@ inside the app, through [Spicetify](https://spicetify.app):
    spicetify apply
    ```
 
-With it, *add to queue* also goes through the app, in one step for a whole
-album or playlist instead of one Web API request per song. Next up comes from the app (no Web API delay, and it follows queue
-changes made anywhere). Hover a song's number for the grip and drag it up or
-down; hover its time for ✕. Moved and removed songs include those Spotify
-added on its own (autoplay); a removed song's place is filled from further
-down the queue. Without the extension (or while Spotify isn't running) the
-panel reads the queue from the Web API as before, without grips and ✕.
+With it, Next up comes from the app (no Web API delay, and it follows queue
+changes made anywhere) and gets the grips and ✕ (see
+[Search and Next up](#search-and-next-up)). *Add to queue* goes through the
+app as well, in one step for a whole album or playlist instead of one Web API
+request per song. Without the extension (or while Spotify isn't running) the
+panel reads the queue from the Web API, without grips and ✕.
+
+The extension is loaded when Spotify starts: after updating this module,
+run `spicetify refresh -e` and restart Spotify to load the new version.
 
 ## Panel position and size
 
@@ -308,8 +341,9 @@ Constants at the top of the files:
   must match `"signal"` of the buttons). Its `--panel` option is in
   [Ways to use it](#ways-to-use-it).
 - `spotify-popup.py`: `HOVER_OPEN_MS`, `LEAVE_CLOSE_MS`, `POLL_MS`,
-  `SEARCH_DELAY_MS`, `SEARCH_LIMIT` (results of each kind), and the panel's
-  CSS in `CSS`.
+  `SEARCH_DELAY_MS`, `SEARCH_LIMIT` (results of each kind), `QUEUE_ADD_MAX`
+  (songs of an album or playlist added to the queue), `BRIDGE_PORT` (also
+  `PORT` in `spicetify/waybar-spotify.js`), and the panel's CSS in `CSS`.
 - `spotify-toggle.sh`: `WS` (special workspace name) and `CLASS` (window class).
 
 ## Troubleshooting
@@ -338,8 +372,13 @@ Constants at the top of the files:
 - **No grips or ✕ in Next up**: the Spicetify extension isn't connected.
   Check that `spicetify config extensions` lists `waybar-spotify.js`, that
   Spicetify supports your Spotify version (`spicetify apply` reports a
-  "version mismatch" otherwise; run `spicetify update`), and that port 8899
-  is free (`ss -ltnp | grep 8899` should show the panel's python).
+  "version mismatch" otherwise: run `spicetify update`, then
+  `spicetify restore backup apply`), and that port 8899 is the panel's
+  (`ss -ltnp | grep 8899` should show its python). After a Spotify update
+  Spicetify has to be applied again.
+- **A dragged song jumps back**: Spotify refused the move (the panel then
+  shows the queue as Spotify has it); running `waybar-spotify panel-daemon`
+  in a terminal shows the reason.
 - **No Next up**: it is hidden while paused, and when `queue_length = 0`
   (check with `waybar-spotify config`).
 - **Panel closes right after a key opens it**: bind `panel-toggle` or
