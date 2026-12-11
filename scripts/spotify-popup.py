@@ -347,7 +347,8 @@ def smallest_image(images):
 
 def fetch_search(query):
     """{"track": [...], "album": [...], "artist": [...]}, each item a dict:
-    title, artists [(name, uri)], sub (plain text after the artists), uri,
+    title, artists [(name, uri)], album (name, uri: songs), sub (plain text
+    after the artists: albums, artists), uri,
     page (what the cover opens), duration (songs), thumb."""
     data = api("GET", "search", {"q": query, "type": "track,album,artist",
                                  "limit": SEARCH_LIMIT})
@@ -358,7 +359,8 @@ def fetch_search(query):
         album = it.get("album") or {}
         out["track"].append({
             "title": it.get("name", ""), "artists": item_artists(it),
-            "sub": album.get("name", ""), "uri": it.get("uri"),
+            "album": (album.get("name", ""), album.get("uri")),
+            "uri": it.get("uri"),
             "page": album.get("uri") or it.get("uri"),
             "duration": it.get("duration_ms", 0) // 1000,
             "thumb": smallest_image(album.get("images") or [])})
@@ -1477,7 +1479,11 @@ class Popup(Gtk.Window):
             t = self._label(cls="q-title", width=34)
             t.set_text(it["title"])
             a = self._label(cls="q-artist", width=40)
-            sub = GLib.markup_escape_text(it.get("sub") or "")
+            # Artists, and a song's album, are links as in Next up.
+            if it.get("album"):
+                sub = artist_markup([it["album"]])
+            else:
+                sub = GLib.markup_escape_text(it.get("sub") or "")
             links = artist_markup(it.get("artists") or [])
             a.set_markup(" \u00b7 ".join(x for x in (links, sub) if x))
             a.connect("activate-link", self._open_uri)

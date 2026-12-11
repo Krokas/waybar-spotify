@@ -19,8 +19,8 @@ The panel shows:
 - **Search**: the magnifier at the left end of the transport row opens a search
   under it. Type to find songs, albums or artists (a tab for each); hovering a
   result shows a play button and, for songs and albums, *add to queue*. The
-  cover opens the song's album, the album or the artist in Spotify. Needs the
-  Spotify Web API, see [Queue setup](#queue-setup-optional).
+  cover opens the song's album, the album or the artist in Spotify, and so do
+  the artist and album names under the title. Needs the Spotify Web API, see [Queue setup](#queue-setup-optional).
 - **Next up**: the next songs in the queue (five by default), each playable
   with one click; click the heading to reload it. Needs the Spotify Web API,
   see [Queue setup](#queue-setup-optional). Shown only while playing: when
