@@ -798,7 +798,7 @@ class Popup(Gtk.Window):
         times.pack_end(self.len_lbl, False, False, 0)
         progress.pack_start(times, False, False, 0)
 
-        # Transport, centred; the search toggle at the right end of the row.
+        # Transport, centred; the search toggle at the left end of the row.
         # The search section slides open right under it (own box: no panel
         # spacing while it is shut).
         controls_area = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -822,7 +822,7 @@ class Popup(Gtk.Window):
         self.search_btn.set_relief(Gtk.ReliefStyle.NONE)
         self.search_btn.set_tooltip_text("Search songs, albums and artists")
         self.search_btn.connect("clicked", lambda *_: self.toggle_search())
-        controls.pack_end(self.search_btn, False, False, 0)
+        controls.pack_start(self.search_btn, False, False, 0)
         controls_area.pack_start(controls, False, False, 0)
         self._build_search(controls_area)
 

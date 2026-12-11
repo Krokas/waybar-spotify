@@ -16,7 +16,7 @@ The panel shows:
 - the album cover, title, artists and album (artists and cover open their pages in Spotify),
 - a seek bar with the elapsed and total time,
 - transport buttons and a button that brings up the Spotify window,
-- **Search**: the magnifier at the end of the transport row opens a search
+- **Search**: the magnifier at the left end of the transport row opens a search
   under it. Type to find songs, albums or artists (a tab for each); hovering a
   result shows a play button and, for songs and albums, *add to queue*. The
   cover opens the song's album, the album or the artist in Spotify. Needs the
