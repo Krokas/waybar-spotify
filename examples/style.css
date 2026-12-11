@@ -1,6 +1,7 @@
-/* Add to ~/.config/waybar/style.css.
+/* Add to ~/.config/waybar/style.css (only needed for the pill).
    The colours come from a colors.css next to it (see colors.css in this
-   folder); the popup reads the same file. */
+   folder); the panel reads the same file. In hover mode the panel also reads
+   these #spotify rules, to measure the pill. */
 
 @import "colors.css";
 

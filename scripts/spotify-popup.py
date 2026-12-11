@@ -88,7 +88,8 @@ def load_settings():
     """Read CONFIG_FILE into CFG; bad or missing values keep the default."""
     import configparser
     cfg = dict(DEFAULTS)
-    parser = configparser.ConfigParser()
+    # Comments may also follow a value ("width = 400  # px"), as in the README.
+    parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
     try:
         parser.read(CONFIG_FILE)
     except configparser.Error as e:

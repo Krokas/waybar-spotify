@@ -1,7 +1,8 @@
-/* ~/.config/waybar/colors.css: the colour names the bar CSS and the popup use.
-   Catppuccin Mocha with its lavender accent; swap in your own, or generate
-   this file from your wallpaper (matugen, pywal...). Without the file the
-   popup falls back to these same values. */
+/* ~/.config/waybar/colors.css: the colour names the bar CSS and the panel use.
+   The panel reads it from there even without Waybar ($WAYBAR_CONFIG_DIR
+   moves it). Catppuccin Mocha with its lavender accent; swap in your own, or
+   generate this file from your wallpaper (matugen, pywal...). Without the
+   file the panel falls back to these same values. */
 @define-color accent   #b4befe;
 @define-color base     #1e1e2e;
 @define-color surface0 #313244;
