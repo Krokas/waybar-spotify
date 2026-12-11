@@ -552,13 +552,18 @@ scale slider { min-width: 10px; min-height: 10px; margin: -4px; border-radius: 5
 .q-play.done { color: @accent; }
 /* Next up with the Spicetify bridge: grip on the number, x on the time */
 .q-grip   { color: @accent; font-size: 20px; min-width: 14px; }
-.q-remove { color: @accent; font-size: 12px; }
+.q-remove { color: @red; font-size: 12px; }
 .q-row.dragging { background-color: alpha(@accent, 0.15); }
 """
 
 FALLBACK_COLORS = b"""
 @define-color accent #b4befe; @define-color base #1e1e2e; @define-color surface0 #313244;
 @define-color overlay0 #6c7086; @define-color text #cdd6f4; @define-color subtext #a6adc8;
+"""
+# Optional names: defined here first, so a colors.css without them still
+# works and one with them wins (a later definition replaces an earlier one).
+OPTIONAL_COLORS = b"""
+@define-color red #f38ba8;
 """
 
 
@@ -2118,9 +2123,9 @@ MODULE_STATE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "spotify-module
 def load_css():
     css = Gtk.CssProvider()
     try:
-        css.load_from_data((WAYBAR / "colors.css").read_bytes() + CSS)
+        css.load_from_data(OPTIONAL_COLORS + (WAYBAR / "colors.css").read_bytes() + CSS)
     except (OSError, GLib.Error):
-        css.load_from_data(FALLBACK_COLORS + CSS)
+        css.load_from_data(OPTIONAL_COLORS + FALLBACK_COLORS + CSS)
     Gtk.StyleContext.add_provider_for_screen(
         Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 

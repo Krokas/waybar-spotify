@@ -167,7 +167,8 @@ The bar CSS and the panel use these GTK colour names: `@accent`, `@base`,
 `~/.config/waybar/colors.css` (see [examples/colors.css](examples/colors.css)),
 by hand or generated from your wallpaper; the panel reads it there even
 without Waybar (or from `$WAYBAR_CONFIG_DIR`). If the file is missing, the
-panel falls back to Catppuccin Mocha.
+panel falls back to Catppuccin Mocha. Optionally `@red` (the remove button in
+Next up; Catppuccin's red when not defined).
 
 **Queue and search (optional)**
 
