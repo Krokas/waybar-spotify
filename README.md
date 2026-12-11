@@ -5,6 +5,8 @@ A Spotify module for [Waybar](https://github.com/Alexays/Waybar) on
 previous / play-pause / next buttons, and a drop-down panel that opens when
 you rest the pointer on the pill.
 
+![The module at the top left of the bar, with its panel open below it](screenshots/2026-12-11_16-59.png)
+
 The panel shows:
 
 - the album cover, title, artists and album (artists and cover open their pages in Spotify),
@@ -23,24 +25,8 @@ your choosing.
 ## Where it is used
 
 It is a module of a Waybar bar on a Hyprland desktop, placed at the left end
-of a bar at the top of the screen:
-
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│ (  ⏸  ⏭   Artist - Song title)        workspaces            clock │
-└──────────────────────────────────────────────────────────────────────┘
-  ┌───────────────────────────────┐
-  │ [cover]  Song title         │  ← opens on hover
-  │          Artist             │
-  │          Album                │
-  │ ━━━━━━━━━━━━━━●─────────────  │
-  │ 1:12                     3:45 │
-  │          ⏮    ⏸    ⏭          │
-  │ NEXT UP                       │
-  │ 1 [▪] Next song        3:01   │
-  │ ...                           │
-  └───────────────────────────────┘
-```
+of a bar at the top of the screen, as in the screenshot above; the panel drops
+down under it.
 
 It controls the Spotify **desktop app** running on the same machine (over
 MPRIS, through `playerctl`). Spotify playing on another device (phone,
