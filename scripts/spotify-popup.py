@@ -37,9 +37,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 PLAYER = "spotify"
-QUEUE_LEN = 5
-COVER = 112
-THUMB = 36
 LEAVE_CLOSE_MS = 500
 SPINNER_H = 44       # space the queue takes while loading
 EXPAND_MS = 260      # blank space growing/shrinking to fit the list
@@ -57,7 +54,68 @@ CONF_DIR = HOME / ".config/spotify-popup"
 STATE_DIR = HOME / ".local/state/spotify-popup"
 CACHE_DIR = HOME / ".cache/spotify-popup"
 TOKEN_FILE = STATE_DIR / "token.json"
+CONFIG_FILE = Path(os.environ.get("SPOTIFY_POPUP_CONFIG", CONF_DIR / "config.ini"))
 PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "spotify-popup.pid"
+
+# --------------------------------------------------------------------------
+# Settings: [panel] in CONFIG_FILE, re-read every time the panel opens
+# --------------------------------------------------------------------------
+
+DEFAULTS = {
+    # Where: "top-left", "top-center", "top-right", "bottom-left", ...
+    "anchor": "top-left",
+    # Distance from the anchored edges, in px. The compositor measures them
+    # from the free area, i.e. from the bar's edge, not the screen's.
+    "offset_x": 7,
+    "offset_y": 6,
+    # Size
+    "width": 380,          # panel width
+    "cover_size": 112,     # album cover
+    "thumb_size": 36,      # covers in Next up
+    "queue_length": 5,     # songs in Next up (0 hides the section)
+}
+INT_LIMITS = {"offset_x": (-10000, 10000), "offset_y": (-10000, 10000),
+              "width": (240, 2000), "cover_size": (32, 600),
+              "thumb_size": (16, 200), "queue_length": (0, 20)}
+VERTICAL = ("top", "bottom")
+HORIZONTAL = ("left", "center", "right")
+CFG = dict(DEFAULTS)
+
+
+def load_settings():
+    """Read CONFIG_FILE into CFG; bad or missing values keep the default."""
+    import configparser
+    cfg = dict(DEFAULTS)
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(CONFIG_FILE)
+    except configparser.Error as e:
+        print(f"spotify-popup: {CONFIG_FILE}: {e}", file=sys.stderr)
+    section = parser["panel"] if parser.has_section("panel") else {}
+    for key, value in section.items():
+        if key not in DEFAULTS:
+            print(f"spotify-popup: unknown setting {key!r}", file=sys.stderr)
+            continue
+        if key == "anchor":
+            v, _, h = value.strip().lower().partition("-")
+            if v in VERTICAL and h in HORIZONTAL:
+                cfg[key] = f"{v}-{h}"
+                continue
+        else:
+            try:
+                n = int(value)
+                lo, hi = INT_LIMITS[key]
+                if lo <= n <= hi:
+                    cfg[key] = n
+                    continue
+            except ValueError:
+                pass
+        print(f"spotify-popup: bad value {key} = {value!r}, using "
+              f"{DEFAULTS[key]!r}", file=sys.stderr)
+    CFG.clear()
+    CFG.update(cfg)
+    return cfg
+
 
 REDIRECT = "http://127.0.0.1:8898/callback"
 SCOPES = "user-read-playback-state user-read-currently-playing"
@@ -167,7 +225,7 @@ def fetch_queue():
     with urllib.request.urlopen(req, timeout=10) as r:
         data = json.load(r) if r.status == 200 else {}
     out = []
-    for item in (data.get("queue") or [])[:QUEUE_LEN]:
+    for item in (data.get("queue") or [])[:CFG["queue_length"]]:
         artists = item_artists(item)
         if item.get("type") == "episode":
             images = item.get("images") or []
@@ -231,6 +289,13 @@ def cached_image(url):
 
 if len(sys.argv) > 1 and sys.argv[1] == "--login":
     login()
+    sys.exit(0)
+
+if len(sys.argv) > 1 and sys.argv[1] == "--print-config":
+    print(f"# {CONFIG_FILE}" + ("" if CONFIG_FILE.exists() else " (not there: defaults)"))
+    print("[panel]")
+    for k, v in load_settings().items():
+        print(f"{k} = {v}")
     sys.exit(0)
 
 
@@ -427,10 +492,16 @@ class Popup(Gtk.Window):
         GtkLayerShell.init_for_window(self)
         GtkLayerShell.set_namespace(self, "spotify-popup")
         GtkLayerShell.set_layer(self, GtkLayerShell.Layer.TOP)
-        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
-        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, True)
-        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, 6)
-        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, 7)
+        vert, horiz = CFG["anchor"].split("-")
+        self.at_bottom = vert == "bottom"
+        E = GtkLayerShell.Edge
+        v_edge = E.BOTTOM if self.at_bottom else E.TOP
+        GtkLayerShell.set_anchor(self, v_edge, True)
+        GtkLayerShell.set_margin(self, v_edge, CFG["offset_y"])
+        if horiz != "center":  # neither side anchored: centred
+            h_edge = E.LEFT if horiz == "left" else E.RIGHT
+            GtkLayerShell.set_anchor(self, h_edge, True)
+            GtkLayerShell.set_margin(self, h_edge, CFG["offset_x"])
         GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.ON_DEMAND)
 
         self.set_app_paintable(True)
@@ -475,17 +546,17 @@ class Popup(Gtk.Window):
     def _build(self):
         panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         panel.set_name("panel")
-        panel.set_size_request(380, -1)
-        # Top-aligned, so the window can be taller than the panel while the
-        # queue animates (the rest is transparent).
-        panel.set_valign(Gtk.Align.START)
+        panel.set_size_request(CFG["width"], -1)
+        # Against the anchored edge, so the window can be taller than the
+        # panel while the queue animates (the rest is transparent).
+        panel.set_valign(Gtk.Align.END if self.at_bottom else Gtk.Align.START)
         self.panel = panel
         self.add(panel)
 
         # Cover + text
         top = Gtk.Box(spacing=14)
         panel.pack_start(top, False, False, 0)
-        self.cover = rounded_pixbuf_area(COVER, 8)
+        self.cover = rounded_pixbuf_area(CFG["cover_size"], 8)
         self.album_uri = None
         top.pack_start(clickable(self.cover, lambda: self._open_uri(None, self.album_uri)),
                        False, False, 0)
@@ -590,13 +661,14 @@ class Popup(Gtk.Window):
         # the old frame during a resize, which squashes the panel. So the
         # window is made tall enough for a full queue from the start; the
         # unused part is transparent and takes no input.
-        inner_w = self.inner_w = 380 - 2 * 14 - 2
-        dummy = self._queue_list([{"title": "x", "artist": "x", "duration": 0}] * QUEUE_LEN)
+        inner_w = self.inner_w = CFG["width"] - 2 * 14 - 2
+        dummy = self._queue_list([{"title": "x", "artist": "x", "duration": 0}]
+                                 * CFG["queue_length"])
         dummy.show_all()
         max_queue_h = dummy.get_preferred_height_for_width(inner_w)[1]
         dummy.destroy()
         panel.show_all()
-        self._set_queue_visible(True)  # measured with the queue in place
+        self._set_queue_visible(CFG["queue_length"] > 0)  # measured with the queue in place
         self.set_size_request(-1, panel.get_preferred_height()[1]
                               + max(0, max_queue_h - SPINNER_H) + 4)
         panel.connect("size-allocate", self._update_input_region)
@@ -670,6 +742,7 @@ class Popup(Gtk.Window):
     def refresh_status(self):
         playing = self._playing()
         self.playpause.set_label("\uf04c" if playing else "\uf04b")
+        playing = playing and CFG["queue_length"] > 0  # 0: no Next up at all
         if playing == self.queue_shown:
             return
         # Paused: nothing under the controls, and no queue requests.
@@ -711,7 +784,7 @@ class Popup(Gtk.Window):
             if not self.alive or url != self.art_url:
                 return
             try:
-                self.cover.pixbuf = load_scaled(path, COVER) if path else None
+                self.cover.pixbuf = load_scaled(path, CFG["cover_size"]) if path else None
             except GLib.Error:
                 self.cover.pixbuf = None
             self.cover.queue_draw()
@@ -841,7 +914,7 @@ class Popup(Gtk.Window):
         self._load_queue()
 
     def _load_queue(self, attempt=0):
-        if not self.alive or not self._playing():
+        if not self.alive or not self._playing() or not CFG["queue_length"]:
             return False  # paused: loaded when playback resumes (refresh_status)
         self.queue_gen += 1
         gen = self.queue_gen
@@ -907,7 +980,7 @@ class Popup(Gtk.Window):
             num.set_text(str(i))
             row.pack_start(num, False, False, 0)
 
-            thumb = rounded_pixbuf_area(THUMB, 4)
+            thumb = rounded_pixbuf_area(CFG["thumb_size"], 4)
             self._set_thumb(thumb, it.get("thumb_path"))
             album = it.get("album_uri") or search_uri(f'{it["title"]} {it["artist"]}')
             row.pack_start(clickable(thumb, lambda u=album: self._open_uri(None, u)),
@@ -999,7 +1072,7 @@ class Popup(Gtk.Window):
         if not self.alive:
             return
         try:
-            area.pixbuf = load_scaled(path, THUMB) if path else None
+            area.pixbuf = load_scaled(path, CFG["thumb_size"]) if path else None
         except GLib.Error:
             area.pixbuf = None
         area.queue_draw()
@@ -1107,6 +1180,7 @@ class Daemon:
         self.state_mtime = None
         self.status = "closed"
         self.pill_w = 0
+        self.popup_rect = None
         self.bar = None
         self.bar_age = 0
         self.hover = 0
@@ -1131,13 +1205,33 @@ class Daemon:
             return
         self.away = 0
         self.pinned = pinned
+        self.popup_rect = None
+        load_settings()  # edits to the config apply from the next opening
         self.popup = Popup(player, self._closed, self.queue_cache)
         self.popup.show_all()
         if pinned:
             self.popup.present()  # ask for keyboard focus, so Escape works
 
+    def _in_panel(self, cx, cy):
+        """Pointer on the panel, wherever the config placed it. Its window
+        (a layer surface; Hyprland knows where) is taller than the panel,
+        which sits against the anchored edge (see Popup)."""
+        if self.popup_rect is None:
+            for mon in hypr("j/layers").values():
+                for layers in mon["levels"].values():
+                    for l in layers:
+                        if l["namespace"] == "spotify-popup":
+                            self.popup_rect = (l["x"], l["y"], l["w"], l["h"])
+            if self.popup_rect is None:
+                return True  # not mapped yet: don't close it meanwhile
+        x, y, w, h = self.popup_rect
+        alloc = self.popup.panel.get_allocation()
+        top = y + h - alloc.height if self.popup.at_bottom else y
+        return x <= cx < x + alloc.width and top <= cy < top + alloc.height
+
     def _closed(self):
         self.popup = None
+        self.popup_rect = None
         self.pinned = False
         self.hover = 0
 
@@ -1195,13 +1289,9 @@ class Daemon:
                 self.hover = 0
             return
 
-        # Panel open: the pill, the gap under the bar and the panel all count.
-        # The window is taller than the panel (see Popup): use the panel.
-        alloc = self.popup.panel.get_allocation()
-        pw, ph = alloc.width, alloc.height
-        px, top = bx, by + bh
-        bottom = top + 6 + ph + 2
-        in_panel = px <= cx < px + pw and top <= cy < bottom
+        # Panel open: the pill and the panel both count (crossing the gap
+        # between them is covered by LEAVE_CLOSE_MS).
+        in_panel = self._in_panel(cx, cy)
         if on_pill or in_panel:
             self.away = 0
             self.pinned = False  # touched: from now on it closes on leave

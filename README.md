@@ -58,6 +58,7 @@ middle click = restart the song, scroll = next / previous.
 | `waybar-spotify app-show`, `app-hide` | Only shows / only hides it. |
 | `waybar-spotify play-pause`, `next`, `previous` | Playback. |
 | `waybar-spotify restart` | Back to the start of the song. |
+| `waybar-spotify config` | Shows the panel's [position and size settings](#panel-position-and-size) and the file they come from. |
 | `waybar-spotify login` | One-time Spotify Web API login for the queue. |
 | `waybar-spotify help` | Lists the commands. |
 
@@ -77,6 +78,7 @@ Runtime files:
 |---|---|
 | `$XDG_RUNTIME_DIR/spotify-popup.pid` | PID of the background process |
 | `$XDG_RUNTIME_DIR/spotify-module` | Last state and text of the pill (written by `spotify-status.sh`, read by the popup to measure it) |
+| `~/.config/spotify-popup/config.ini` | Panel position and size (optional, see [Panel position and size](#panel-position-and-size)) |
 | `~/.config/spotify-popup/client_id` | Your Spotify app's client ID (queue only) |
 | `~/.local/state/spotify-popup/token.json` | OAuth tokens, mode 600 (queue only) |
 | `~/.cache/spotify-popup/` | Downloaded cover images |
@@ -170,16 +172,43 @@ MPRIS has no queue, so *Next up* reads it from the Spotify Web API:
 The token refreshes itself afterwards. Until this is done the panel works
 without the queue and says how to set it up.
 
+## Panel position and size
+
+Set in `~/.config/spotify-popup/config.ini` (another path: set
+`SPOTIFY_POPUP_CONFIG` for Waybar). Every key is optional; copy
+[examples/config.ini](examples/config.ini) to start:
+
+```ini
+[panel]
+anchor = top-left      # top-left, top-center, top-right, bottom-left, bottom-center, bottom-right
+offset_x = 7           # px from the anchored side (ignored for *-center)
+offset_y = 6           # px from the anchored top/bottom
+width = 380            # panel width
+cover_size = 112       # album cover
+thumb_size = 36        # covers in Next up
+queue_length = 5       # songs in Next up; 0 removes the section and its Web API requests
+```
+
+- The file is read each time the panel opens, so a saved change shows the
+  next time you hover the pill: no restart needed.
+- Offsets are measured from the free area of the screen, as Hyprland lays out
+  layer surfaces: with a bar at the top, `offset_y = 6` puts the panel 6 px
+  under the bar, not 6 px from the screen edge.
+- `waybar-spotify config` prints the settings in use and the file they came
+  from. A bad or unknown value is reported on stderr and its default is used.
+- The panel opens on the focused monitor.
+- Hovering still starts from the pill. A panel placed away from it stays open
+  while the pointer travels over, for `LEAVE_CLOSE_MS` (0.5 s).
+
 ## Customising
 
+Fonts and colours are in the CSS (see [Requirements](#requirements)).
 Constants at the top of the files:
 
 - `spotify-status.sh`: `MAX_LEN` (pill text length, default 35), `SIGNAL` (5;
   must match `"signal"` of the buttons).
-- `spotify-popup.py`: `QUEUE_LEN`, `COVER`, `THUMB` sizes, `HOVER_OPEN_MS`,
-  `LEAVE_CLOSE_MS`, `POLL_MS`; the panel's position (`set_margin`, 6 px below
-  the bar, 7 px from the left edge, matching the bar's `margin-left`) and its
-  CSS in `CSS`.
+- `spotify-popup.py`: `HOVER_OPEN_MS`, `LEAVE_CLOSE_MS`, `POLL_MS`, and the
+  panel's CSS in `CSS`.
 - `spotify-toggle.sh`: `WS` (special workspace name) and `CLASS` (window class).
 
 ## Troubleshooting

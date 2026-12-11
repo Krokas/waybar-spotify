@@ -27,6 +27,7 @@ Playback
   play-pause, next, previous, restart (seek to the start of the song)
 
 Setup
+  config          show the panel's position and size settings, and their file
   login           authorise the Spotify Web API (needed for the queue)
   help            this text
 USAGE
@@ -52,6 +53,7 @@ case $1 in
   play-pause|next|previous)
                 exec playerctl -p "$PLAYER" "$1" ;;
   restart)      exec playerctl -p "$PLAYER" position 0 ;;
+  config)       exec python3 "$DIR/spotify-popup.py" --print-config ;;
   login)        exec python3 "$DIR/spotify-popup.py" --login ;;
   help|-h|--help) usage ;;
   *)            usage >&2; exit 2 ;;
