@@ -86,6 +86,11 @@
       await player().removeFromQueue([ref(t)]);
       return true;
     },
+    // Add songs to the end of the queue, in order, in one go.
+    async add({ uris }) {
+      await player().addToQueue(uris.map((uri) => ({ uri })));
+      return uris.length;
+    },
     // Move one song before or after another (both by uid, uri as fallback).
     async move({ uid, uri, before, after }) {
       const t = find(uid, uri);

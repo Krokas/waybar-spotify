@@ -55,6 +55,7 @@ SEARCH_DELAY_MS = 150   # typing pause before a search is sent (on top of
                         # the entry's own 150 ms)
 SEARCH_LIMIT = 10       # results of each kind (songs, albums, artists)
 REVEAL_MS = 180         # search section sliding open / shut
+QUEUE_ADD_MAX = 100     # songs of an album or playlist added to the queue
 EDIT_SETTLE_MS = 1500   # after a reorder/remove: re-read the queue if the
                         # client hasn't said it changed by then
 
@@ -355,9 +356,9 @@ def fetch_search(query):
     title, artists [(name, uri)], album (name, uri: songs), sub (plain text
     after the artists: albums, artists), uri,
     page (what the cover opens), duration (songs), thumb."""
-    data = api("GET", "search", {"q": query, "type": "track,album,artist",
+    data = api("GET", "search", {"q": query, "type": "track,album,artist,playlist",
                                  "limit": SEARCH_LIMIT})
-    out = {"track": [], "album": [], "artist": []}
+    out = {"track": [], "album": [], "artist": [], "playlist": []}
     for it in (data.get("tracks") or {}).get("items") or []:
         if not it:
             continue
@@ -387,6 +388,18 @@ def fetch_search(query):
             "title": it.get("name", ""), "artists": [],
             "sub": genres or "Artist", "uri": it.get("uri"), "page": it.get("uri"),
             "thumb": smallest_image(it.get("images") or [])})
+    for it in (data.get("playlists") or {}).get("items") or []:
+        if not it:
+            continue  # the API lists unavailable playlists as null
+        owner = it.get("owner") or {}
+        count = ((it.get("items") or it.get("tracks") or {}).get("total"))
+        out["playlist"].append({
+            "title": it.get("name", ""),
+            # The owner links to their profile, as artists link to theirs.
+            "artists": [(owner.get("display_name") or owner.get("id") or "", owner.get("uri"))],
+            "sub": f"{count} songs" if count is not None else "Playlist",
+            "uri": it.get("uri"), "page": it.get("uri"),
+            "thumb": smallest_image(it.get("images") or [])})
     return out
 
 
@@ -400,26 +413,43 @@ def can_modify_playback():
     return scope is None or "user-modify-playback-state" in scope.split()
 
 
-def add_to_queue(uri):
-    """Queue a song, or every song of an album, in order. Returns the count."""
-    if not can_modify_playback():
-        raise ApiError("Adding to the queue needs a new login: run "
-                       "waybar-spotify login, then try again.")
+def add_to_queue(uri, bridge=None):
+    """Queue a song, or the songs of an album or playlist (the first
+    QUEUE_ADD_MAX), in order. Returns (songs added, songs it has)."""
     _, kind, ident = (uri.split(":") + ["", ""])[:3]  # spotify:album:ID
-    if kind == "album":
-        uris, path = [], f"albums/{ident}/tracks"
-        params = {"limit": 50}
-        while path:
+    if kind in ("album", "playlist"):
+        # Playlist entries wrap the song ("item"; formerly "track").
+        if kind == "album":
+            path, pick = f"albums/{ident}/tracks", lambda e: e
+        else:
+            path, pick = f"playlists/{ident}/items", lambda e: e.get("item") or e.get("track")
+        uris, total, params = [], 0, {"limit": 50}
+        while path and len(uris) < QUEUE_ADD_MAX:
             page = api("GET", path, params)
-            uris += [t["uri"] for t in page.get("items") or [] if t and t.get("uri")]
+            total = page.get("total") or total
+            for e in page.get("items") or []:
+                t = pick(e) if e else None
+                if t and t.get("uri") and not t.get("is_local") and not e.get("is_local"):
+                    uris.append(t["uri"])
             nxt = page.get("next")
             path = nxt.split("/v1/", 1)[1] if nxt else None
             params = None  # the next link carries them
+        uris = uris[:QUEUE_ADD_MAX]
     else:
-        uris = [uri]
+        uris, total = [uri], 1
+    # The Spotify app takes them all in one go; the Web API one at a time.
+    if bridge and bridge.connected:
+        try:
+            bridge.call("add", {"uris": uris})
+            return len(uris), max(total, len(uris))
+        except ApiError as e:  # an older extension, say: use the Web API
+            print(f"spotify-popup: bridge add: {e}", file=sys.stderr)
+    if not can_modify_playback():
+        raise ApiError("Adding to the queue needs a new login: run "
+                       "waybar-spotify login, then try again.")
     for u in uris:
         api("POST", "me/player/queue", {"uri": u})
-    return len(uris)
+    return len(uris), max(total, len(uris))
 
 
 if len(sys.argv) > 1 and sys.argv[1] == "--login":
@@ -1800,7 +1830,8 @@ class Popup(Gtk.Window):
 
     # ---- search ----------------------------------------------------------
 
-    KINDS = (("track", "Songs"), ("album", "Albums"), ("artist", "Artists"))
+    KINDS = (("track", "Songs"), ("album", "Albums"), ("artist", "Artists"),
+             ("playlist", "Playlists"))
 
     def _build_search(self, parent):
         self.search_open = False
@@ -2065,8 +2096,9 @@ class Popup(Gtk.Window):
             buttons = []
             if kind != "artist":
                 q = Gtk.Button(label="\U000f0412")
-                q.set_tooltip_text("Add to queue" if kind == "track"
-                                   else "Add the album to the queue")
+                q.set_tooltip_text({"track": "Add to queue",
+                                    "album": "Add the album to the queue",
+                                    "playlist": "Add the playlist to the queue"}[kind])
                 q.connect("clicked", lambda b, u=it["uri"]: self._queue_uri(u, b))
                 buttons.append(q)
             p = Gtk.Button(label="\uf04b")
@@ -2123,12 +2155,15 @@ class Popup(Gtk.Window):
     def _queue_uri(self, uri, button):
         button.set_sensitive(False)
 
-        def done(count, err):
+        def done(res, err):
             if not self.alive:
                 return
             button.set_sensitive(True)
+            count, total = res or (0, 0)
+            if not err and count < total:
+                err = f"Added the first {count} of its {total} songs."
             self._search_message(err)
-            if err:
+            if not res:
                 return
             ctx = button.get_style_context()
             ctx.add_class("done")
@@ -2143,7 +2178,8 @@ class Popup(Gtk.Window):
             GLib.timeout_add(2000, restore)
             # Show it in Next up (the API takes a moment to list it).
             GLib.timeout_add(500, self._reload_queue_after_add)
-        api_thread(lambda: add_to_queue(uri), done)
+        bridge = self.bridge
+        api_thread(lambda: add_to_queue(uri, bridge), done)
 
     def _reload_queue_after_add(self):
         if self.alive:

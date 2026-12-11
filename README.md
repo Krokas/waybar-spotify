@@ -17,10 +17,11 @@ The panel shows:
 - a seek bar with the elapsed and total time,
 - transport buttons and a button that brings up the Spotify window,
 - **Search**: the magnifier at the left end of the transport row opens a search
-  under it. Type to find songs, albums or artists (a tab for each); hovering a
-  result shows a play button and, for songs and albums, *add to queue*. The
-  cover opens the song's album, the album or the artist in Spotify, and so do
-  the artist and album names under the title. The query and its results stay
+  under it. Type to find songs, albums, artists or playlists (a tab for
+  each); hovering a result shows a play button and, except for artists, *add
+  to queue* (an album or playlist adds its songs, the first 100 at most). The
+  cover opens the song's album, the album, artist or playlist in Spotify, and
+  so do the names under the title (artists, album, playlist owner). The query and its results stay
   until you clear the query: shutting the search or the panel only hides
   them. Needs the Spotify Web API, see [Queue setup](#queue-setup-optional).
 - **Next up**: the next songs in the queue (five by default), each playable
@@ -257,7 +258,8 @@ inside the app, through [Spicetify](https://spicetify.app):
    spicetify apply
    ```
 
-With it, Next up comes from the app (no Web API delay, and it follows queue
+With it, *add to queue* also goes through the app, in one step for a whole
+album or playlist instead of one Web API request per song. Next up comes from the app (no Web API delay, and it follows queue
 changes made anywhere). Hover a song's number for the grip and drag it up or
 down; hover its time for ✕. Moved and removed songs include those Spotify
 added on its own (autoplay); a removed song's place is filled from further
