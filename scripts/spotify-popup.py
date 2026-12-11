@@ -540,7 +540,6 @@ scale slider { min-width: 10px; min-height: 10px; margin: -4px; border-radius: 5
 .s-tab label { font-size: 12px; }
 .s-tab:hover { color: @accent; }
 .s-tab.active { background: alpha(@accent, 0.15); color: @accent; }
-#tabs spinner { color: @accent; }
 #results, #results viewport { background: transparent; border: none; box-shadow: none; }
 #results scrollbar { background: transparent; border: none; }
 #results scrollbar slider { background: alpha(@accent, 0.35); min-width: 4px; border: none; }
@@ -1282,6 +1281,21 @@ class Popup(Gtk.Window):
         rev.add(box)
         self.search_box = box
 
+        # Divider and heading as Next up has them; the spinner beside the
+        # heading while a search is on its way.
+        sep = Gtk.Box()
+        sep.set_name("sep")
+        box.pack_start(sep, False, False, 0)
+        heading_row = Gtk.Box(spacing=8)
+        heading_row.set_name("heading-row")
+        heading = self._label("heading", ellipsize=False)
+        heading.set_text("SEARCH")
+        heading_row.pack_start(heading, False, False, 0)
+        self.search_spinner = Gtk.Spinner()
+        self.search_spinner.set_size_request(12, 12)
+        heading_row.pack_start(self.search_spinner, False, False, 0)
+        box.pack_start(heading_row, False, False, 0)
+
         entry = Gtk.SearchEntry()
         entry.set_name("search-entry")
         entry.set_placeholder_text("Search songs, albums or artists")
@@ -1302,9 +1316,6 @@ class Popup(Gtk.Window):
             tabs.pack_start(b, False, False, 0)
             self.search_tabs[kind] = b
         self.search_tabs["track"].get_style_context().add_class("active")
-        self.search_spinner = Gtk.Spinner()
-        self.search_spinner.set_size_request(12, 12)
-        tabs.pack_end(self.search_spinner, False, False, 4)
         box.pack_start(tabs, False, False, 0)
 
         self.search_hint = self._label("hint", ellipsize=False)
