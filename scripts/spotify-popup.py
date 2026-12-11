@@ -551,7 +551,7 @@ scale slider { min-width: 10px; min-height: 10px; margin: -4px; border-radius: 5
 #results scrollbar slider { background: alpha(@accent, 0.35); min-width: 4px; border: none; }
 .q-play.done { color: @accent; }
 /* Next up with the Spicetify bridge: grip on the number, x on the time */
-.q-grip   { color: @accent; font-size: 13px; min-width: 14px; }
+.q-grip   { color: @accent; font-size: 20px; min-width: 14px; }
 .q-remove { color: @accent; font-size: 12px; }
 .q-row.dragging { background-color: alpha(@accent, 0.15); }
 """
@@ -1507,6 +1507,7 @@ class Popup(Gtk.Window):
             hover = Gtk.EventBox()  # the whole row; created early for the cells
             hover.item = it
             if editable:
+                num.set_xalign(0.5)  # same centre as the grip that replaces it
                 cell = self._swap_cell(num, "\U000f01dd", "q-grip", "grab",
                                        on_press=lambda w, ev, h=hover: self._drag_start(w, ev, h, box))
                 cell.connect("motion-notify-event", self._drag_motion)
