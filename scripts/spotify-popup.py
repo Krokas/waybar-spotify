@@ -515,6 +515,8 @@ label link, label link:visited { color: @accent; }
 label link:hover { color: @text; }
 .q-artist link, .q-artist link:visited { color: @subtext; }
 .q-artist link:hover { color: @accent; }
+.q-title link, .q-title link:visited { color: @text; }
+.q-title link:hover { color: @accent; }
 #album  { color: @subtext; font-style: italic; }
 .time   { color: @overlay0; font-size: 11px; }
 #controls button {
@@ -2073,7 +2075,12 @@ class Popup(Gtk.Window):
             text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             text.set_valign(Gtk.Align.CENTER)
             t = self._label(cls="q-title", width=34)
-            t.set_text(it["title"])
+            if kind == "playlist":
+                # The name opens the playlist in Spotify, as the cover does.
+                t.set_markup(artist_markup([(it["title"], it["page"])]))
+                t.connect("activate-link", self._open_uri)
+            else:
+                t.set_text(it["title"])
             a = self._label(cls="q-artist", width=40)
             # Artists, and a song's album, are links as in Next up.
             if it.get("album"):

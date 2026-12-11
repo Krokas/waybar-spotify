@@ -21,7 +21,8 @@ The panel shows:
   each); hovering a result shows a play button and, except for artists, *add
   to queue* (an album or playlist adds its songs, the first 100 at most). The
   cover opens the song's album, the album, artist or playlist in Spotify, and
-  so do the names under the title (artists, album, playlist owner). The query and its results stay
+  so do the names under the title (artists, album, playlist owner) and a
+  playlist's own name. The query and its results stay
   until you clear the query: shutting the search or the panel only hides
   them. Needs the Spotify Web API, see [Queue setup](#queue-setup-optional).
 - **Next up**: the next songs in the queue (five by default), each playable
