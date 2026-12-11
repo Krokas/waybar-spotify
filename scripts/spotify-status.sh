@@ -3,10 +3,15 @@
 # playerctl -F blocks until a player appears, so this keeps running across
 # Spotify restarts and never needs a polling interval.
 #
-# Usage: spotify-status.sh [--panel hover|click|none]
-#   hover (default): run the panel's process, opening it on resting over the pill
-#   click: run it without hover; open it with a click (`waybar-spotify panel`)
-#   none:  no panel; the pill only (the panel-* commands can still start one)
+# Usage: spotify-status.sh [--panel hover|click|none] [--max-len N]
+#   --panel hover (default): run the panel's process, opening it on resting
+#           over the pill
+#   --panel click: run it without hover; open it with a click
+#           (`waybar-spotify panel`)
+#   --panel none:  no panel; the pill only (the panel-* commands can still
+#           start one)
+#   --max-len N: longest pill text in characters (default 35); longer is cut
+#           with an ellipsis
 #
 # After every update it pokes waybar with SIGRTMIN+5 so the transport buttons
 # (spotify-button.sh) re-evaluate at the same moment.
@@ -19,9 +24,14 @@ while (( $# )); do
   case $1 in
     --panel) PANEL=$2; shift 2 ;;
     --panel=*) PANEL=${1#*=}; shift ;;
-    *) echo "usage: ${0##*/} [--panel hover|click|none]" >&2; exit 2 ;;
+    --max-len) MAX_LEN=$2; shift 2 ;;
+    --max-len=*) MAX_LEN=${1#*=}; shift ;;
+    *) echo "usage: ${0##*/} [--panel hover|click|none] [--max-len N]" >&2; exit 2 ;;
   esac
 done
+if ! [[ $MAX_LEN =~ ^[0-9]+$ ]] || (( MAX_LEN < 5 )); then
+  echo "${0##*/}: --max-len: a number, 5 or more" >&2; exit 2
+fi
 case $PANEL in
   hover|click|none) ;;
   *) echo "${0##*/}: --panel: hover, click or none" >&2; exit 2 ;;

@@ -19,8 +19,8 @@ Queue and search setup (once):
   2. echo <client id> > ~/.config/spotify-popup/client_id
   3. waybar-spotify login   (or spotify-popup.py --login; opens the browser)
 
-Panel position and size: ~/.config/spotify-popup/config.ini, see DEFAULTS
-below and the README.
+Settings (position, size, font, hover timings, limits):
+~/.config/spotify-popup/config.ini, see DEFAULTS below and the README.
 """
 
 import base64
@@ -44,7 +44,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 PLAYER = "spotify"
-LEAVE_CLOSE_MS = 500
 SPINNER_H = 44       # space the queue takes while loading
 EXPAND_MS = 260      # blank space growing/shrinking to fit the list
 FADE_IN_MS = 220
@@ -53,9 +52,7 @@ QUEUE_RETRIES = 6       # API still on the previous song: ask again...
 QUEUE_RETRY_MS = 700    # ...this often
 SEARCH_DELAY_MS = 150   # typing pause before a search is sent (on top of
                         # the entry's own 150 ms)
-SEARCH_LIMIT = 10       # results of each kind (songs, albums, artists)
 REVEAL_MS = 180         # search section sliding open / shut
-QUEUE_ADD_MAX = 100     # songs of an album or playlist added to the queue
 EDIT_SETTLE_MS = 1500   # after a reorder/remove: re-read the queue if the
                         # client hasn't said it changed by then
 
@@ -72,63 +69,92 @@ CONFIG_FILE = Path(os.environ.get("SPOTIFY_POPUP_CONFIG", CONF_DIR / "config.ini
 PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "spotify-popup.pid"
 
 # --------------------------------------------------------------------------
-# Settings: [panel] in CONFIG_FILE, re-read every time the panel opens
+# Settings: CONFIG_FILE, re-read when the panel opens and, for the hover
+# timings, when the file changes (Daemon._watch_config)
 # --------------------------------------------------------------------------
 
 DEFAULTS = {
-    # Where: "top-left", "top-center", "top-right", "bottom-left", ...
-    "anchor": "top-left",
-    # Distance from the anchored edges, in px. The compositor measures them
-    # from the free area, i.e. from the bar's edge, not the screen's.
-    "offset_x": 7,
-    "offset_y": 6,
-    # Size
-    "width": 380,          # panel width
-    "cover_size": 112,     # album cover
-    "thumb_size": 36,      # covers in Next up
-    "queue_length": 5,     # songs in Next up (0 hides the section)
-    "search_rows": 6,      # search results shown before the list scrolls
+    "panel": {
+        # Where: "top-left", "top-center", "top-right", "bottom-left", ...
+        "anchor": "top-left",
+        # Distance from the anchored edges, in px. The compositor measures
+        # them from the free area, i.e. from the bar's edge, not the screen's.
+        "offset_x": 7,
+        "offset_y": 6,
+        # Size
+        "width": 380,          # panel width
+        "cover_size": 112,     # album cover
+        "thumb_size": 36,      # covers in Next up
+        "queue_length": 5,     # songs in Next up (0 hides the section)
+        "search_rows": 6,      # search results shown before the list scrolls
+        # Text font (a Nerd Font: the icons come from it)
+        "font": "CaskaydiaCove Nerd Font Propo",
+    },
+    "behaviour": {
+        "hover_open_ms": 250,  # resting on the pill this long opens the panel
+        "leave_close_ms": 500, # away from pill and panel this long closes it
+        "search_limit": 10,    # search results of each kind
+        "queue_add_max": 100,  # songs of an album or playlist added to the queue
+    },
 }
 INT_LIMITS = {"offset_x": (-10000, 10000), "offset_y": (-10000, 10000),
               "width": (240, 2000), "cover_size": (32, 600),
               "thumb_size": (16, 200), "queue_length": (0, 20),
-              "search_rows": (2, 20)}
+              "search_rows": (2, 20), "hover_open_ms": (0, 10000),
+              "leave_close_ms": (0, 60000), "search_limit": (1, 50),
+              "queue_add_max": (1, 1000)}
+SECTION_OF = {k: sec for sec, keys in DEFAULTS.items() for k in keys}
 VERTICAL = ("top", "bottom")
 HORIZONTAL = ("left", "center", "right")
-CFG = dict(DEFAULTS)
+CFG = {k: v for keys in DEFAULTS.values() for k, v in keys.items()}
+
+
+def _parse(key, value):
+    """The setting's value, or None if it isn't a valid one."""
+    value = value.strip()
+    if key == "anchor":
+        v, _, h = value.lower().partition("-")
+        return f"{v}-{h}" if v in VERTICAL and h in HORIZONTAL else None
+    if key == "font":
+        # Goes into CSS between quotes: no characters that could escape them.
+        value = value.strip("'\"")
+        return value if value and not any(c in value for c in '"\\;{}\n') else None
+    try:
+        n = int(value)
+    except ValueError:
+        return None
+    lo, hi = INT_LIMITS[key]
+    return n if lo <= n <= hi else None
 
 
 def load_settings():
     """Read CONFIG_FILE into CFG; bad or missing values keep the default."""
     import configparser
-    cfg = dict(DEFAULTS)
+    cfg = {k: v for keys in DEFAULTS.values() for k, v in keys.items()}
     # Comments may also follow a value ("width = 400  # px"), as in the README.
     parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
     try:
         parser.read(CONFIG_FILE)
     except configparser.Error as e:
         print(f"spotify-popup: {CONFIG_FILE}: {e}", file=sys.stderr)
-    section = parser["panel"] if parser.has_section("panel") else {}
-    for key, value in section.items():
-        if key not in DEFAULTS:
-            print(f"spotify-popup: unknown setting {key!r}", file=sys.stderr)
+    for name in parser.sections():
+        if name not in DEFAULTS:
+            print(f"spotify-popup: unknown section [{name}]", file=sys.stderr)
             continue
-        if key == "anchor":
-            v, _, h = value.strip().lower().partition("-")
-            if v in VERTICAL and h in HORIZONTAL:
-                cfg[key] = f"{v}-{h}"
+        for key, value in parser[name].items():
+            if key not in SECTION_OF:
+                print(f"spotify-popup: unknown setting {key!r}", file=sys.stderr)
                 continue
-        else:
-            try:
-                n = int(value)
-                lo, hi = INT_LIMITS[key]
-                if lo <= n <= hi:
-                    cfg[key] = n
-                    continue
-            except ValueError:
-                pass
-        print(f"spotify-popup: bad value {key} = {value!r}, using "
-              f"{DEFAULTS[key]!r}", file=sys.stderr)
+            if SECTION_OF[key] != name:
+                print(f"spotify-popup: {key} belongs in [{SECTION_OF[key]}], "
+                      f"not [{name}]", file=sys.stderr)
+                continue
+            parsed = _parse(key, value)
+            if parsed is None:
+                print(f"spotify-popup: bad value {key} = {value!r}, using "
+                      f"{cfg[key]!r}", file=sys.stderr)
+            else:
+                cfg[key] = parsed
     CFG.clear()
     CFG.update(cfg)
     return cfg
@@ -358,7 +384,7 @@ def fetch_search(query):
     after the artists: albums, artists), uri,
     page (what the cover opens), duration (songs), thumb."""
     data = api("GET", "search", {"q": query, "type": "track,album,artist,playlist",
-                                 "limit": SEARCH_LIMIT})
+                                 "limit": CFG["search_limit"]})
     out = {"track": [], "album": [], "artist": [], "playlist": []}
     for it in (data.get("tracks") or {}).get("items") or []:
         if not it:
@@ -422,7 +448,7 @@ def can_modify_playback():
 
 def add_to_queue(uri, bridge=None):
     """Queue a song, or the songs of an album or playlist (the first
-    QUEUE_ADD_MAX), in order. Returns (songs added, songs it has)."""
+    queue_add_max), in order. Returns (songs added, songs it has)."""
     _, kind, ident = (uri.split(":") + ["", ""])[:3]  # spotify:album:ID
     if kind in ("album", "playlist"):
         # Playlist entries wrap the song ("item"; formerly "track").
@@ -431,7 +457,7 @@ def add_to_queue(uri, bridge=None):
         else:
             path, pick = f"playlists/{ident}/items", lambda e: e.get("item") or e.get("track")
         uris, total, params = [], 0, {"limit": 50}
-        while path and len(uris) < QUEUE_ADD_MAX:
+        while path and len(uris) < CFG["queue_add_max"]:
             page = api("GET", path, params)
             total = page.get("total") or total
             for e in page.get("items") or []:
@@ -441,7 +467,7 @@ def add_to_queue(uri, bridge=None):
             nxt = page.get("next")
             path = nxt.split("/v1/", 1)[1] if nxt else None
             params = None  # the next link carries them
-        uris = uris[:QUEUE_ADD_MAX]
+        uris = uris[:CFG["queue_add_max"]]
     else:
         uris, total = [uri], 1
     # The Spotify app takes them all in one go; the Web API one at a time.
@@ -485,9 +511,11 @@ if len(sys.argv) > 2 and sys.argv[1] == "--send":
 
 if len(sys.argv) > 1 and sys.argv[1] == "--print-config":
     print(f"# {CONFIG_FILE}" + ("" if CONFIG_FILE.exists() else " (not there: defaults)"))
-    print("[panel]")
-    for k, v in load_settings().items():
-        print(f"{k} = {v}")
+    cfg = load_settings()
+    for name, keys in DEFAULTS.items():
+        print(f"\n[{name}]")
+        for k in keys:
+            print(f"{k} = {cfg[k]}")
     sys.exit(0)
 
 
@@ -506,7 +534,7 @@ gi.require_version("Playerctl", "2.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell, Pango, Playerctl  # noqa: E402
 
 CSS = b"""
-* { font-family: "CaskaydiaCove Nerd Font Propo"; font-size: 13px; }
+* { font-size: 13px; }  /* the family comes from the font setting (apply_font) */
 window { background: transparent; }
 #panel {
   background-color: alpha(@base, 0.95);
@@ -2300,7 +2328,6 @@ class Popup(Gtk.Window):
 # --------------------------------------------------------------------------
 
 POLL_MS = 100
-HOVER_OPEN_MS = 250
 MODULE_STATE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "spotify-module"
 
 
@@ -2312,6 +2339,20 @@ def load_css():
         css.load_from_data(OPTIONAL_COLORS + FALLBACK_COLORS + CSS)
     Gtk.StyleContext.add_provider_for_screen(
         Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+
+FONT_CSS = None
+
+
+def apply_font():
+    """The font setting, as CSS over the panel's own (re-applied when it
+    changes)."""
+    global FONT_CSS
+    if FONT_CSS is None:
+        FONT_CSS = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), FONT_CSS, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+    FONT_CSS.load_from_data(f'* {{ font-family: "{CFG["font"]}"; }}'.encode())
 
 
 def hypr(cmd):
@@ -2384,7 +2425,34 @@ class Daemon:
         # Opened by a command: stays open until the pointer has been on it
         # and left, or it is hidden / toggled / Escaped away.
         self.pinned = False
+        self.config_mtime = None
+        self.config_age = 0
+        self._reload_settings()
         GLib.timeout_add(POLL_MS, self.poll)
+
+    def _reload_settings(self):
+        try:
+            self.config_mtime = CONFIG_FILE.stat().st_mtime_ns
+        except OSError:
+            self.config_mtime = None
+        font = CFG.get("font")
+        load_settings()
+        if FONT_CSS is None or CFG["font"] != font:
+            apply_font()
+
+    def _watch_config(self):
+        """With hover on, the timings matter while the panel is shut: pick
+        up a saved config within a second, not only at the next opening."""
+        self.config_age -= 1
+        if self.config_age > 0:
+            return
+        self.config_age = 1000 // POLL_MS
+        try:
+            mtime = CONFIG_FILE.stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        if mtime != self.config_mtime:
+            self._reload_settings()
 
     def handle(self, cmd):
         if cmd == "show":
@@ -2415,7 +2483,7 @@ class Daemon:
         self.away = 0
         self.pinned = pinned
         self.popup_rect = None
-        load_settings()  # edits to the config apply from the next opening
+        self._reload_settings()  # edits to the config apply from the next opening
         self.popup = Popup(player, self._closed, self.queue_cache, self.search_state,
                            self.bridge)
         self.popup.show_all()
@@ -2493,6 +2561,7 @@ class Daemon:
             return  # nothing to watch: no IPC at all
         on_pill = False
         if self.hover_mode:
+            self._watch_config()
             self.read_state()
             bar = self.bar_rect()
             if bar:
@@ -2504,7 +2573,7 @@ class Daemon:
         if self.popup is None:
             if on_pill and self.status in ("playing", "paused"):
                 self.hover += 1
-                if (self.hover * POLL_MS >= HOVER_OPEN_MS
+                if (self.hover * POLL_MS >= CFG["hover_open_ms"]
                         and not hypr("j/activeworkspace").get("hasfullscreen")):
                     self.show()
             else:
@@ -2512,7 +2581,7 @@ class Daemon:
             return
 
         # Panel open: the pill and the panel both count (crossing the gap
-        # between them is covered by LEAVE_CLOSE_MS).
+        # between them is covered by leave_close_ms).
         cur = hypr("j/cursorpos")
         in_panel = self._in_panel(cur["x"], cur["y"])
         if in_panel is None:
@@ -2524,7 +2593,7 @@ class Daemon:
             self.pinned = False  # touched: from now on it closes on leave
         elif not self.pinned:
             self.away += 1
-            if self.away * POLL_MS >= LEAVE_CLOSE_MS:
+            if self.away * POLL_MS >= CFG["leave_close_ms"]:
                 self.popup.destroy()
 
 

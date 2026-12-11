@@ -35,7 +35,7 @@ Playback
   play-pause, next, previous, restart (seek to the start of the song)
 
 Setup
-  config          show the panel's position and size settings, and their file
+  config          show the panel's settings in use, and their file
   login           authorise the Spotify Web API (needed for the queue and search)
   help            this text
 USAGE

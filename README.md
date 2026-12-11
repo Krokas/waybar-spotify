@@ -29,8 +29,8 @@ See [Search and Next up](#search-and-next-up) for what each part does. Both
 need the Spotify Web API ([setup](#queue-and-search-setup-optional)); the
 rest of the panel works without it.
 
-Its position (any corner, or centred at the top or bottom) and size are set in
-a [config file](#panel-position-and-size).
+Its position (any corner, or centred at the top or bottom), size, font, hover
+timings and a few limits are [settings](#settings).
 
 The Spotify desktop app itself lives on a Hyprland *scratchpad* (special
 workspace): `waybar-spotify app`, or a right click on the pill, shows and
@@ -66,10 +66,10 @@ search under them; it slides shut again with the magnifier or Escape.
 
 - Type in the field at the top; results appear as you type, under tabs for
   *Songs*, *Albums*, *Artists* and *Playlists* (the tabs show once there are
-  results). Up to 10 of each kind (`SEARCH_LIMIT`).
+  results). Up to 10 of each kind (`search_limit` in the [settings](#settings)).
 - Hovering a result shows **play** (▶) and, except for artists, **add to
   queue**. An album or playlist adds its songs in order, the first 100 at most
-  (`QUEUE_ADD_MAX`); the panel says so when there were more.
+  (`queue_add_max`); the panel says so when there were more.
 - The cover opens the song's album, the album, artist or playlist in Spotify;
   the names under the title (artists, album, playlist owner) and a playlist's
   own name are links too.
@@ -123,7 +123,7 @@ It only listens on its socket then: no polling while the panel is closed.
 |---|---|
 | `scripts/spotify-status.sh` | Waybar `custom/spotify` module. Follows `playerctl -F` and prints one JSON line per change (text, class `playing` / `paused` / `closed`). Starts `spotify-popup.py` in the background (`--panel hover`, the default, with hover; `click` without; `none` not at all) and stops it when Waybar exits. After each update it sends Waybar `SIGRTMIN+5` so the buttons refresh. |
 | `scripts/spotify-button.sh` | The three transport buttons (`prev`, `playpause`, `next`). Print nothing when no player exists, which hides them. |
-| `scripts/spotify-popup.py` | The panel's process (GTK 3, layer-shell); also the Web API client for the queue and the search. Takes `show` / `hide` / `toggle` / `click` on a socket (`--send CMD`; the `panel-*` commands use it). With `--hover` it also polls the pointer through Hyprland's IPC socket ten times a second (about 0.4 % CPU): resting 250 ms on the pill opens the panel, leaving pill and panel for 500 ms closes it (not while the search is open); it measures the pill with an offscreen copy styled by Waybar's own `style.css`, so the hover area matches whatever text is shown, and does not open over fullscreen windows. Without `--hover` it polls only while the panel is open. Reads the [panel settings](#panel-position-and-size) each time it opens. Escape closes the search, then the panel. |
+| `scripts/spotify-popup.py` | The panel's process (GTK 3, layer-shell); also the Web API client for the queue and the search. Takes `show` / `hide` / `toggle` / `click` on a socket (`--send CMD`; the `panel-*` commands use it). With `--hover` it also polls the pointer through Hyprland's IPC socket ten times a second (about 0.4 % CPU): resting 250 ms on the pill opens the panel, leaving pill and panel for 500 ms closes it (both [settings](#settings); not while the search is open); it measures the pill with an offscreen copy styled by Waybar's own `style.css`, so the hover area matches whatever text is shown, and does not open over fullscreen windows. Without `--hover` it polls only while the panel is open. Reads the [settings](#settings) each time the panel opens, and with hover also when the file changes. Escape closes the search, then the panel. |
 | `scripts/waybar-spotify` | The command-line entry point: every action of the module (see [Commands](#commands-and-key-bindings)). The Waybar mouse actions call it too. |
 | `scripts/spotify-toggle.sh` | Shows / hides the Spotify window on `special:spotify`, launching it first if needed; pulls it back if it was dragged to a normal workspace. Takes `toggle`, `show` or `hide`. |
 | `spicetify/waybar-spotify.js` | Optional [Spicetify](https://spicetify.app) extension: a bridge that lets the panel read the queue from the Spotify app, remove or move songs in it (the Web API can't) and add many at once. It connects to the panel's process over a WebSocket on `127.0.0.1:8899` and retries quietly while that isn't running; the panel accepts only Spotify's own origin. |
@@ -139,7 +139,7 @@ Runtime files:
 | `$XDG_RUNTIME_DIR/spotify-popup.pid` | PID of the panel's process (a new one replaces the old) |
 | `$XDG_RUNTIME_DIR/spotify-popup.sock` | Its command socket, mode 600 |
 | `$XDG_RUNTIME_DIR/spotify-module` | Last state and text of the pill (written by `spotify-status.sh`; read in hover mode to measure the pill) |
-| `~/.config/spotify-popup/config.ini` | Panel position and size (optional, see [Panel position and size](#panel-position-and-size)) |
+| `~/.config/spotify-popup/config.ini` | Settings (optional, see [Settings](#settings)) |
 | `~/.config/spotify-popup/client_id` | Your Spotify app's client ID (queue and search only) |
 | `~/.local/state/spotify-popup/token.json` | OAuth tokens, mode 600 (queue and search only) |
 | `~/.cache/spotify-popup/` | Downloaded cover images |
@@ -161,7 +161,7 @@ Runtime files:
 | `waybar-spotify app-show`, `app-hide` | Only shows / only hides it. |
 | `waybar-spotify play-pause`, `next`, `previous` | Playback. |
 | `waybar-spotify restart` | Back to the start of the song. |
-| `waybar-spotify config` | Shows the panel's [position and size settings](#panel-position-and-size) and the file they come from. |
+| `waybar-spotify config` | Shows the [settings](#settings) in use and the file they come from. |
 | `waybar-spotify login` | One-time Spotify Web API login for the queue and the search. |
 | `waybar-spotify help` | Lists the commands. |
 
@@ -205,7 +205,7 @@ Any other launcher, hotkey daemon or terminal can run them the same way.
 | `jq` | JSON output of the pill, parsing `hyprctl` output |
 | `python` (3.8+), `python-gobject`, `python-cairo` | the panel, `waybar-spotify config` / `login` |
 | `gtk3`, `gtk-layer-shell` | the panel window (`GtkLayerShell-0.1` typelib) |
-| `ttf-cascadia-code-nerd` | the icons; the CSS uses *CaskaydiaCove Nerd Font Propo* (any Nerd Font works if you change the `font-family` in `style.css` and at the top of `CSS` in `spotify-popup.py`) |
+| `ttf-cascadia-code-nerd` | the icons; *CaskaydiaCove Nerd Font Propo* by default (any Nerd Font works: set `font` in the [settings](#settings) for the panel, and the `font-family` in `style.css` for the pill) |
 | `xdg-utils` (or any browser) | opening the browser once for the queue login |
 
 Debian/Ubuntu: `playerctl gir1.2-playerctl-2.0 jq python3-gi python3-gi-cairo
@@ -257,8 +257,8 @@ Then merge the snippets by hand (without the pill, skip 1 and 2):
    (window rule for the scratchpad), plus any
    [key bindings](#commands-and-key-bindings) you want.
 4. Optional: copy [examples/config.ini](examples/config.ini) to
-   `~/.config/spotify-popup/config.ini` to move or resize the panel
-   ([details](#panel-position-and-size)).
+   `~/.config/spotify-popup/config.ini` to move or resize the panel, change
+   its font or hover timings ([details](#settings)).
 5. With the pill: restart Waybar (`pkill waybar; waybar &`); the panel's
    process starts with it. Without: nothing to restart, the first `panel-*`
    command starts it.
@@ -322,11 +322,11 @@ panel reads the queue from the Web API, without grips and ✕.
 The extension is loaded when Spotify starts: after updating this module,
 run `spicetify refresh -e` and restart Spotify to load the new version.
 
-## Panel position and size
+## Settings
 
 Set in `~/.config/spotify-popup/config.ini` (another path: set
-`SPOTIFY_POPUP_CONFIG` in the panel's environment, see above). Every key is optional; copy
-[examples/config.ini](examples/config.ini) to start:
+`SPOTIFY_POPUP_CONFIG` in the panel's environment, see above). Every key is
+optional; copy [examples/config.ini](examples/config.ini) to start:
 
 ```ini
 [panel]
@@ -336,12 +336,21 @@ offset_y = 6           # px from the anchored top/bottom
 width = 380            # panel width
 cover_size = 112       # album cover
 thumb_size = 36        # covers in Next up
-queue_length = 5       # songs in Next up; 0 removes the section and its Web API requests
+queue_length = 5       # songs in Next up; 0 removes the section and its requests
 search_rows = 6        # search results shown before the list scrolls
+font = CaskaydiaCove Nerd Font Propo   # the panel's font; a Nerd Font (icons)
+
+[behaviour]
+hover_open_ms = 250    # resting on the pill this long opens the panel (hover)
+leave_close_ms = 500   # away from pill and panel this long closes it (hover)
+search_limit = 10      # search results of each kind (1 to 50)
+queue_add_max = 100    # songs of an album or playlist added to the queue (1 to 1000)
 ```
 
 - The file is read each time the panel opens, so a saved change shows the
-  next time it opens (by hover, click or command): no restart needed.
+  next time it opens (by hover, click or command): no restart needed. With
+  hover on, the panel's process also notices a saved file within a second,
+  so new hover timings apply while the panel is shut.
 - Offsets are measured from the free area of the screen, as Hyprland lays out
   layer surfaces: with a bar at the top, `offset_y = 6` puts the panel 6 px
   under the bar, not 6 px from the screen edge.
@@ -352,21 +361,22 @@ search_rows = 6        # search results shown before the list scrolls
   squashes a panel that resizes while open); on a short screen the search
   list gets fewer rows instead.
 - With hover, opening still starts from the pill. A panel placed away from it
-  stays open while the pointer travels over, for `LEAVE_CLOSE_MS` (0.5 s).
+  stays open while the pointer travels over, for `leave_close_ms` (0.5 s).
 
 ## Customising
 
-Fonts and colours are in the CSS (see [Requirements](#requirements)).
-Constants at the top of the files:
+Most choices are [settings](#settings). Beyond those:
 
-- `spotify-status.sh`: `MAX_LEN` (pill text length, default 35), `SIGNAL` (5;
-  must match `"signal"` of the buttons). Its `--panel` option is in
-  [Ways to use it](#ways-to-use-it).
-- `spotify-popup.py`: `HOVER_OPEN_MS`, `LEAVE_CLOSE_MS`, `POLL_MS`,
-  `SEARCH_DELAY_MS`, `SEARCH_LIMIT` (results of each kind), `QUEUE_ADD_MAX`
-  (songs of an album or playlist added to the queue), `BRIDGE_PORT` (also
-  `PORT` in `spicetify/waybar-spotify.js`), and the panel's CSS in `CSS`.
-- `spotify-toggle.sh`: `WS` (special workspace name) and `CLASS` (window class).
+- Colours: `colors.css` (see [Theme](#requirements)); the pill's look and
+  font: Waybar's `style.css`; the panel's CSS: `CSS` in `spotify-popup.py`.
+- The pill's text length: `spotify-status.sh --max-len N` in the Waybar
+  `exec` (default 35 characters; longer text is cut with "…"). Its
+  `--panel` option is in [Ways to use it](#ways-to-use-it).
+- Constants at the top of the files, rarely worth changing:
+  `spotify-status.sh`: `SIGNAL` (5; must match `"signal"` of the buttons).
+  `spotify-popup.py`: `POLL_MS`, `SEARCH_DELAY_MS`, the animation timings,
+  `BRIDGE_PORT` (also `PORT` in `spicetify/waybar-spotify.js`).
+  `spotify-toggle.sh`: `WS` (special workspace name) and `CLASS` (window class).
 
 ## Troubleshooting
 
@@ -415,8 +425,9 @@ Constants at the top of the files:
 - **Settings ignored**: `waybar-spotify config` shows the file it reads and the
   values in use; warnings about bad values go to stderr, visible when running
   `waybar-spotify panel-daemon` in a terminal.
-- **Nerd Font glyphs show as boxes**: the font isn't installed, or the
-  `font-family` names a font without the icons.
+- **Nerd Font glyphs show as boxes**: the font isn't installed, or `font` in
+  the [settings](#settings) (panel) or the `font-family` in `style.css` (pill)
+  names a font without the icons.
 
 ## License
 
