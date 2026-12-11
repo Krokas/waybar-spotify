@@ -404,6 +404,12 @@ def fetch_search(query):
     return out
 
 
+def search_available():
+    """Search needs the Web API set up: a client ID and a login. Without
+    them the panel shows no search at all (button, section, room for it)."""
+    return bool(client_id()) and TOKEN_FILE.exists()
+
+
 def can_modify_playback():
     """Was the token granted the scope to add to the queue? Tokens from
     before the search existed were not."""
@@ -1207,6 +1213,11 @@ class Popup(Gtk.Window):
         self.search_btn.set_tooltip_text("Search songs, albums and artists")
         self.search_btn.connect("clicked", lambda *_: self.toggle_search())
         controls.pack_start(self.search_btn, False, False, 0)
+        # Checked at each opening, so the search appears once set up.
+        self.has_search = search_available()
+        if not self.has_search:
+            self.search_btn.set_no_show_all(True)
+            self.search_btn.hide()
         controls_area.pack_start(controls, False, False, 0)
         self._build_search(controls_area)
 
@@ -1265,19 +1276,21 @@ class Popup(Gtk.Window):
         self._set_queue_visible(CFG["queue_length"] > 0)  # measured with the queue in place
         # Room for the search section too, opened at its tallest; on a short
         # screen its result list gets fewer rows before it scrolls.
-        search_h = self._measure_search(inner_w)
+        search_h = self._measure_search(inner_w) if self.has_search else 0
         height = (panel.get_preferred_height()[1] + max(0, max_queue_h - SPINNER_H)
                   + search_h + 4)
         avail = available_height()
-        if avail:
+        if avail and self.has_search:
             over = height - (avail - CFG["offset_y"])
             cut = min(max(0, over), self.results_max_h - 2 * self.result_row_h)
             if cut > 0:
                 self.results_max_h -= cut
                 height -= cut
-        self.results_scroll.set_max_content_height(self.results_max_h)
+        if self.has_search:
+            self.results_scroll.set_max_content_height(self.results_max_h)
         self.set_size_request(-1, height)
-        self._restore_search()
+        if self.has_search:
+            self._restore_search()
         panel.connect("size-allocate", self._update_input_region)
 
     # ---- state -----------------------------------------------------------
@@ -1958,6 +1971,8 @@ class Popup(Gtk.Window):
             self._fetch_thumbs(res, self.search_gen)
 
     def toggle_search(self):
+        if not self.has_search and not self.search_open:
+            return
         self.search_open = not self.search_open
         ctx = self.search_btn.get_style_context()
         if self.search_open:
@@ -2102,7 +2117,9 @@ class Popup(Gtk.Window):
             # Shown on hover, as in Next up: play, and (not for artists)
             # add to the queue.
             buttons = []
-            if kind != "artist":
+            # Add to queue: through the Spicetify extension, or the Web API
+            # if the login allows changing the queue; else no button.
+            if kind != "artist" and self._can_queue():
                 q = Gtk.Button(label="\U000f0412")
                 q.set_tooltip_text({"track": "Add to queue",
                                     "album": "Add the album to the queue",
@@ -2127,6 +2144,9 @@ class Popup(Gtk.Window):
             hover.connect("leave-notify-event", self._row_hover, row, buttons, False)
             box.pack_start(hover, False, False, 0)
         return box
+
+    def _can_queue(self):
+        return bool(self.bridge and self.bridge.connected) or can_modify_playback()
 
     def _fetch_thumbs(self, res, gen):
         """Covers in the background, the shown kind first; each appears as

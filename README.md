@@ -20,7 +20,8 @@ The panel shows:
 - transport buttons, a search button at their left and a button that brings
   up the Spotify window at the right,
 - **Search** (opened by the magnifier): songs, albums, artists and playlists,
-  to play or add to the queue,
+  to play or add to the queue. **Hidden until the Spotify Web API is set up**
+  (see [below](#search-and-next-up)),
 - **Next up**: the next songs in the queue (five by default), to play,
   and with the optional Spicetify extension to reorder by dragging or remove.
 
@@ -43,6 +44,23 @@ your choosing.
 
 **Search.** The magnifier at the left of the transport buttons opens the
 search under them; it slides shut again with the magnifier or Escape.
+
+> **The search is hidden unless its requirements are met.** Without them the
+> panel has no magnifier and no search section at all. It needs:
+>
+> 1. a Spotify developer app's client ID in `~/.config/spotify-popup/client_id`,
+> 2. a login: `waybar-spotify login` (saves `~/.local/state/spotify-popup/token.json`).
+>
+> Both are described in [Queue and search setup](#queue-and-search-setup-optional).
+> The panel checks each time it opens, so the magnifier appears the next time
+> after setting up; no restart needed.
+>
+> Inside the search, the **add to queue** button is likewise shown only when
+> the songs can be added: with the [Spicetify extension](#remove-and-reorder-optional)
+> connected, or with a login that granted `user-modify-playback-state`
+> (logins from before the search didn't: run `waybar-spotify login` again).
+> Adding through the Web API also needs Spotify Premium; without it the panel
+> says so when you try. Playing a result needs neither.
 
 - Type in the field at the top; results appear as you type, under tabs for
   *Songs*, *Albums*, *Artists* and *Playlists* (the tabs show once there are
@@ -267,11 +285,13 @@ Web API:
    ```
 
 The token refreshes itself afterwards. Until this is done the panel works
-without the queue and the search, and says how to set them up.
+without them: Next up says how to set it up, and the search is hidden
+(no magnifier).
 
 Logged in before the search existed? Searching works with the old login, but
-*add to queue* asks you to run `waybar-spotify login` once more, to grant the
-new permission.
+the *add to queue* button stays hidden (unless the Spicetify extension is
+connected) until you run `waybar-spotify login` once more, to grant the new
+permission.
 
 ### Remove and reorder (optional)
 
@@ -363,8 +383,14 @@ Constants at the top of the files:
   rules shown in the example.
 - **"Couldn't load the queue."**: run `waybar-spotify login` again (the token
   was revoked or the app's redirect URI doesn't match).
-- **"Adding to the queue needs a new login"**: the token predates the
-  search; run `waybar-spotify login` once more.
+- **No magnifier (search button)**: the search is hidden until the Web API
+  is set up: `~/.config/spotify-popup/client_id` must exist and
+  `waybar-spotify login` must have been run (see
+  [Queue and search setup](#queue-and-search-setup-optional)). Close and open
+  the panel after setting up.
+- **Search results have no *add to queue* button**: the login predates the
+  search (run `waybar-spotify login` once more), and the Spicetify extension
+  isn't connected.
 - **"Adding to the queue needs Spotify Premium"**: the Web API only lets
   Premium accounts change the queue; *play* still works.
 - **Panel stays open after the pointer left**: the search is open; Escape or
